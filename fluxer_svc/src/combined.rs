@@ -8,9 +8,25 @@ use crate::router::{
 use crate::shard::{Endpoint, ShardService, serve, shard_metrics};
 use crate::transport::{Transport, TransportMessage, reply_bytes, reply_json_error};
 use bytes::Bytes;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::warn;
+
+// Combined mode answers callers directly, so a service whose callers wait longer than
+// SHARD_REQUEST_TIMEOUT can raise it (unfurl: the API waits 12 s, fetches allow 10 s).
+const REQUEST_TIMEOUT_ENV: &str = "FLUXER_SVC_REQUEST_TIMEOUT_MS";
+
+fn request_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        std::env::var(REQUEST_TIMEOUT_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(SHARD_REQUEST_TIMEOUT)
+    })
+}
 
 #[derive(Debug)]
 enum CallError {
@@ -165,7 +181,7 @@ where
     S: ShardService<Request = R::Request, Response = R::Response>,
 {
     let cache_request = (R::CACHES_RESPONSES && !broadcast).then(|| request.clone());
-    let response = tokio::time::timeout(SHARD_REQUEST_TIMEOUT, service.shard.handle(request))
+    let response = tokio::time::timeout(request_timeout(), service.shard.handle(request))
         .await
         .map_err(|_| CallError::Timeout)?
         .map_err(CallError::Handler)?;

@@ -11,6 +11,9 @@ Personal fork of [fluxerapp/fluxer](https://github.com/fluxerapp/fluxer) carryin
   fails, the normal unfurl runs. Override the list with
   `FLUXER_UNFURL_HOST_REWRITES=tiktok.com=tnktok.com,instagram.com=vxinstagram.com,...`
   (empty value disables it).
+- In combined mode (`FLUXER_SVC_MODE=combined`), `FLUXER_SVC_REQUEST_TIMEOUT_MS` replaces the
+  fixed 5 s request timeout. Fixers that serve a video (fetch the page, then the media proxy
+  probes the video) often need more than 5 s; the API waits 12 s for an unfurl, so 11000 fits.
 
 ## Images
 
