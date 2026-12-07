@@ -343,7 +343,7 @@ pub(crate) fn parse_masked_link(
     };
     if !has_visible_content(link_text)
         || is_slash_command_masked_link_text(trimmed_link_text)
-        || is_email_like(trimmed_link_text)
+        || (is_email_like(trimmed_link_text) && !is_mailto_of(trimmed_link_text, url_info.url))
         || url_info.url.len() > MAX_LINK_URL_LENGTH
         || !is_valid_masked_link_url(scan, position + url_info.start, url_info.url.len())
         || (starts_with_url(trimmed_link_text)
@@ -448,8 +448,7 @@ pub(crate) fn parse_url_segment(
     }
     let text = &scan.text[position..];
     let url = &text[..end];
-    let escaped = matches!(byte_at(text, 0), b'"' | b'\'')
-        || (end < text.len() && matches!(byte_at(text, end), b'"' | b'\''));
+    let escaped = end < text.len() && matches!(byte_at(text, end), b'"' | b'\'');
     Some(ParserResult {
         node: Node::Link {
             text: None,
@@ -925,6 +924,10 @@ fn is_email_like(text: &str) -> bool {
     text[at + 1..].contains('.')
 }
 
+fn is_mailto_of(email: &str, url: &str) -> bool {
+    starts_with(url, "mailto:") && url["mailto:".len()..].eq_ignore_ascii_case(email)
+}
+
 pub fn is_valid_email(text: &str) -> bool {
     let Some(at) = text
         .bytes()
@@ -974,7 +977,10 @@ pub fn normalize_phone_number(text: &str) -> String {
 }
 
 fn is_trimmed_autolink_punctuation(char: u8) -> bool {
-    matches!(char, b'.' | b',' | b';' | b':' | b'!' | b'?')
+    matches!(
+        char,
+        b'.' | b',' | b';' | b':' | b'!' | b'?' | b'"' | b'\'' | b']'
+    )
 }
 
 fn has_terminal_tld(text: &str) -> bool {

@@ -10,6 +10,7 @@ pub(in crate::server) use input::{
     spool_stored_media,
 };
 pub(in crate::server) use strip::{StrippedMedia, probe_audio_duration, strip_media};
+use strip::{normalize_content_type, strip_loaded_media};
 
 use crate::{
     constants::{self, AssetExtension},
@@ -32,8 +33,10 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
 };
 use bytes::Bytes;
+use http_body::Body as _;
 use input::LoadedMediaInput;
 use std::{sync::Arc, time::Duration};
+use tracing::warn;
 
 const SERVED_VARIANT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -66,6 +69,7 @@ pub(in crate::server) async fn resolve_metadata(
         NSFWPolicy::Disabled
     };
     let mut metadata = extract_metadata(app, &input, true, nsfw).await?;
+    let data = include_data.then_some(input.data);
     let is_image = metadata["content_type"]
         .as_str()
         .is_some_and(|content_type| content_type.starts_with("image/"));
@@ -76,10 +80,70 @@ pub(in crate::server) async fn resolve_metadata(
             metadata[field] = served[field].take();
         }
     }
-    Ok(MetadataOutput {
-        metadata,
-        data: include_data.then_some(input.data),
-    })
+    Ok(MetadataOutput { metadata, data })
+}
+
+pub(in crate::server) struct IngestedMedia {
+    pub(in crate::server) metadata: serde_json::Value,
+    pub(in crate::server) stored: StrippedMedia,
+    pub(in crate::server) stripped: bool,
+}
+
+pub(in crate::server) async fn ingest_media(
+    app: &Arc<AppState>,
+    input: MediaInput,
+    scan_nsfw: bool,
+) -> Result<IngestedMedia, MediaFailure> {
+    let input = load_media_input(app, input, MediaInputLimit::INTERNAL_REQUEST).await?;
+    let nsfw = if scan_nsfw {
+        app.media.nsfw().policy()
+    } else {
+        app.media.nsfw().record_declined_scan();
+        NSFWPolicy::Disabled
+    };
+    let sniffed = mime::sniff(&input.data).mime;
+    let (metadata, early_strip) = tokio::join!(
+        extract_metadata(app, &input, true, nsfw),
+        strip_loaded_media(app, input.data.clone(), Some(sniffed.to_owned())),
+    );
+    let metadata = metadata?;
+    let content_type = metadata["content_type"].as_str().map(ToOwned::to_owned);
+    let sniffed_type = content_type
+        .as_deref()
+        .is_none_or(|content_type| normalize_content_type(content_type) == sniffed);
+    let stripped = match early_strip {
+        Ok(stored) if sniffed_type => Ok(stored),
+        Err(failure @ (MediaFailure::StripTimeout | MediaFailure::StripUnsupportedType))
+            if sniffed_type =>
+        {
+            Err(failure)
+        }
+        _ => strip_loaded_media(app, input.data.clone(), content_type.clone()).await,
+    };
+    let original = input.data;
+    match stripped {
+        Ok(stored) => Ok(IngestedMedia {
+            metadata,
+            stored,
+            stripped: true,
+        }),
+        Err(failure) => {
+            warn!(
+                reason = failure.code(),
+                filename = input.filename.as_str(),
+                "ingest kept the original bytes because stripping failed"
+            );
+            Ok(IngestedMedia {
+                metadata,
+                stored: StrippedMedia {
+                    data: original,
+                    content_type: content_type.unwrap_or_default(),
+                    dimensions: None,
+                },
+                stripped: false,
+            })
+        }
+    }
 }
 
 async fn served_variant_metadata(
@@ -103,7 +167,15 @@ async fn served_variant_metadata(
         if response.status() != StatusCode::OK {
             return None;
         }
-        let data = to_bytes(response.into_body(), constants::MAX_MEDIA_PROXY_BYTES)
+        let body = response.into_body();
+        let reserved = body
+            .size_hint()
+            .upper()
+            .and_then(|upper| usize::try_from(upper).ok())
+            .unwrap_or(constants::MAX_MEDIA_PROXY_BYTES)
+            .min(constants::MAX_MEDIA_PROXY_BYTES);
+        let _reservation = app.media.external_buffer_bytes().try_reserve(reserved)?;
+        let data = to_bytes(body, constants::MAX_MEDIA_PROXY_BYTES)
             .await
             .ok()?;
         let input = LoadedMediaInput {

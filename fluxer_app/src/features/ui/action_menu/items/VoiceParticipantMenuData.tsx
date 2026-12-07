@@ -34,6 +34,7 @@ import {
 	REMOVE_TIMEOUT_DESCRIPTOR,
 	TIMEOUT_DESCRIPTOR,
 } from '@app/features/moderation/utils/ModerationMessageDescriptors';
+import {openReportUserProfileModal} from '@app/features/moderation/utils/ReportActionUtils';
 import SelectedChannel from '@app/features/navigation/state/SelectedChannel';
 import {SoundType} from '@app/features/notification/utils/SoundUtils';
 import Permission from '@app/features/permissions/state/Permission';
@@ -72,6 +73,7 @@ import {
 	MessageUserIcon,
 	PopOutIcon,
 	RemoveFriendIcon,
+	ReportMessageIcon,
 	SelfDeafenIcon,
 	SelfMuteIcon,
 	SendFriendRequestIcon,
@@ -131,11 +133,14 @@ import UserSettings from '@app/features/user/state/UserSettings';
 import Users from '@app/features/user/state/Users';
 import {canPerform} from '@app/features/user/utils/AccountGates';
 import {blockedDmConfirmModal, openDMChannelOrShowError} from '@app/features/user/utils/DMActionUtils';
+import {getFormattingLocale} from '@app/features/user/utils/LocaleUtils';
 import * as NicknameUtils from '@app/features/user/utils/NicknameUtils';
+import * as StageCommands from '@app/features/voice/commands/StageCommands';
 import * as VoiceCallLayoutCommands from '@app/features/voice/commands/VoiceCallLayoutCommands';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
-import {CameraPreviewModalInRoom} from '@app/features/voice/components/modals/CameraPreviewModal';
-import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
+import {LazyCameraPreviewModalInRoom} from '@app/features/voice/components/LazyVoiceComponents';
+import VoiceRuntime from '@app/features/voice/engine/VoiceRuntime';
+import {VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import CallMediaPrefs from '@app/features/voice/state/CallMediaPrefs';
 import EntranceSoundListenerPrefs from '@app/features/voice/state/EntranceSoundListenerPrefs';
 import ParticipantVolume from '@app/features/voice/state/ParticipantVolume';
@@ -143,11 +148,19 @@ import PopoutWindowManager, {
 	isVoicePopoutSupported,
 	type VoiceTilePopoutSource,
 } from '@app/features/voice/state/PopoutWindowManager';
+import StageOptimisticRoles from '@app/features/voice/state/StageOptimisticRoles';
 import StreamAudioPrefs from '@app/features/voice/state/StreamAudioPrefs';
 import VoiceCallLayout from '@app/features/voice/state/VoiceCallLayout';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import * as CallUtils from '@app/features/voice/utils/CallUtils';
 import {hasActiveDirectCallWithUser} from '@app/features/voice/utils/PrivateCallMenuUtils';
+import {
+	CANCEL_INVITE_DESCRIPTOR,
+	INVITE_TO_SPEAK_DESCRIPTOR,
+	MOVE_TO_AUDIENCE_DESCRIPTOR,
+	SPEAK_ON_STAGE_DESCRIPTOR,
+} from '@app/features/voice/utils/StageMessageDescriptors';
+import {canManageStageSpeakers, type StageRole} from '@app/features/voice/utils/StageUtils';
 import {
 	getVoiceVideoSettingsLabel,
 	VOICE_COMMUNITY_DEAFEN_DESCRIPTOR,
@@ -165,11 +178,15 @@ import {
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {buildVoiceParticipantIdentity} from '@app/features/voice/utils/VoiceParticipantIdentity';
 import {TierGatedActions} from '@fluxer/constants/src/AccountTierConstants';
-import {ChannelTypes, Permissions, TEXT_BASED_CHANNEL_TYPES} from '@fluxer/constants/src/ChannelConstants';
+import {
+	isGuildVoiceLikeChannelType,
+	Permissions,
+	TEXT_BASED_CHANNEL_TYPES,
+} from '@fluxer/constants/src/ChannelConstants';
 import {RelationshipTypes} from '@fluxer/constants/src/UserConstants';
 import {msg, plural} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
-import {Track} from 'livekit-client';
+import {HeadphonesIcon, MicrophoneIcon, MicrophoneStageIcon, XIcon} from '@phosphor-icons/react';
 import {useCallback, useMemo} from 'react';
 
 const logger = new Logger('VoiceParticipantMenuData');
@@ -181,6 +198,11 @@ const ENTRANCE_SOUND_SUBMENU_DESCRIPTOR = msg({
 const MUTE_ENTRANCE_SOUND_DESCRIPTOR = msg({
 	message: 'Mute entrance sound',
 	comment: "Voice menu checkbox label that locally silences a user's entrance sound.",
+});
+const REPORT_PARTICIPANT_DESCRIPTOR = msg({
+	message: 'Report',
+	comment:
+		'Voice and call participant menu action that reports this person to the safety team, for example for something they said or showed in the call.',
 });
 const ENTRANCE_SOUND_VOLUME_DESCRIPTOR = msg({
 	message: 'Entrance sound volume',
@@ -201,6 +223,7 @@ export interface VoiceParticipantMenuDataOptions extends VoiceParticipantMenuReq
 	deviceConnectionCount?: number;
 	isDeviceGroupExpanded?: boolean;
 	onToggleDeviceGroup?: () => void;
+	stageTarget?: {channelId: string; role: StageRole};
 }
 
 export interface VoiceParticipantMenuData {
@@ -215,6 +238,7 @@ export interface VoiceParticipantMenuData {
 	hasMultipleConnections: boolean;
 	voiceChannels: Array<{id: string; name: string}>;
 	hasVoiceChannels: boolean;
+	isStageTarget: boolean;
 }
 
 export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOptions): VoiceParticipantMenuData {
@@ -232,6 +256,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 		deviceConnectionCount = 0,
 		isDeviceGroupExpanded = false,
 		onToggleDeviceGroup,
+		stageTarget,
 	} = options;
 	const source = normalizeVoiceParticipantMenuRequest({surface, source: requestedSource});
 	const streamKey = source.kind === 'screen-share' ? source.streamKey : undefined;
@@ -280,25 +305,25 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 		);
 	}, [onClose, openDmChannel, displayName, i18n]);
 	const currentUserVoiceStateInGuild = guildId
-		? MediaEngine.getCurrentUserVoiceState(guildId)
-		: MediaEngine.getCurrentUserVoiceState();
-	const isCurrentUserConnectedToVoice = currentUserVoiceStateInGuild !== null || MediaEngine.connectionId !== null;
-	const connectionVoiceState = connectionId ? MediaEngine.getVoiceStateByConnectionId(connectionId) : null;
-	const allVoiceStates = MediaEngine.getAllVoiceStates();
+		? VoiceRuntime.getCurrentUserVoiceState(guildId)
+		: VoiceRuntime.getCurrentUserVoiceState();
+	const isCurrentUserConnectedToVoice = currentUserVoiceStateInGuild !== null || VoiceRuntime.connectionId !== null;
+	const connectionVoiceState = connectionId ? VoiceRuntime.getVoiceStateByConnectionId(connectionId) : null;
+	const allVoiceStates = VoiceRuntime.getAllVoiceStates();
 	const targetHasVoiceStateInLocalRoom =
-		MediaEngine.channelId !== null &&
+		VoiceRuntime.channelId !== null &&
 		Object.values(allVoiceStates).some((guildData) =>
-			Object.values(guildData[MediaEngine.channelId ?? ''] ?? {}).some((voiceState) => voiceState.user_id === user.id),
+			Object.values(guildData[VoiceRuntime.channelId ?? ''] ?? {}).some((voiceState) => voiceState.user_id === user.id),
 		);
 	const isTargetInLocalVoiceRoom =
-		MediaEngine.connected &&
-		MediaEngine.connectionId !== null &&
-		MediaEngine.channelId !== null &&
-		(connectionVoiceState?.channel_id === MediaEngine.channelId || (!connectionId && targetHasVoiceStateInLocalRoom));
-	const currentUserVoiceState = MediaEngine.getCurrentUserVoiceState();
-	const currentConnectionId = MediaEngine.connectionId;
+		VoiceRuntime.connected &&
+		VoiceRuntime.connectionId !== null &&
+		VoiceRuntime.channelId !== null &&
+		(connectionVoiceState?.channel_id === VoiceRuntime.channelId || (!connectionId && targetHasVoiceStateInLocalRoom));
+	const currentUserVoiceState = VoiceRuntime.getCurrentUserVoiceState();
+	const currentConnectionId = VoiceRuntime.connectionId;
 	const currentConnectionVoiceState = currentConnectionId
-		? MediaEngine.getVoiceStateByConnectionId(currentConnectionId)
+		? VoiceRuntime.getVoiceStateByConnectionId(currentConnectionId)
 		: null;
 	const showMyOwnScreenShare = VoiceSettings.showMyOwnScreenShare;
 	const showNonVideoParticipants = VoiceSettings.showNonVideoParticipants;
@@ -311,7 +336,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 	const connectionVolume = connectionId ? ParticipantVolume.getConnectionVolume(connectionId) : 100;
 	const streamVolume = streamKey ? StreamAudioPrefs.getVolume(streamKey) : 100;
 	const isStreamMuted = streamKey ? StreamAudioPrefs.isMuted(streamKey) : false;
-	const callId = MediaEngine.connectionId ?? '';
+	const callId = VoiceRuntime.connectionId ?? '';
 	const participantIdentity = connectionId ? buildVoiceParticipantIdentity(user.id, connectionId) : '';
 	const isVideoDisabled =
 		callId && participantIdentity ? CallMediaPrefs.isVideoDisabled(callId, participantIdentity) : false;
@@ -337,13 +362,24 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 		return acc;
 	}, [guildId, user.id, allVoiceStates]);
 	const hasMultipleConnections = userVoiceStates.length > 1;
-	const userVoiceState = guildId ? MediaEngine.getVoiceState(guildId, user.id) : null;
+	const userVoiceState = guildId ? VoiceRuntime.getVoiceState(guildId, user.id) : null;
+	const stageTargetState = connectionVoiceState ?? userVoiceState;
+	const stageTargetChannelId = stageTargetState?.channel_id ?? stageTarget?.channelId ?? null;
+	const stageTargetChannel = stageTargetChannelId ? (Channels.getChannel(stageTargetChannelId) ?? null) : null;
+	const isStageTarget = stageTargetChannel?.isStage() ?? false;
+	const canManageTargetStage = isStageTarget && canManageStageSpeakers(stageTargetChannel);
+	let stageTargetRole: StageRole | null = null;
+	if (isStageTarget) {
+		stageTargetRole = stageTargetState?.channel_id
+			? StageOptimisticRoles.roleOf(stageTargetState)
+			: (stageTarget?.role ?? null);
+	}
 	const voiceChannels = useMemo(() => {
 		if (!guildId) return [];
 		const channels = Channels.getGuildChannels(guildId);
 		return channels
 			.filter((channel) => {
-				if (channel.type !== ChannelTypes.GUILD_VOICE) return false;
+				if (!isGuildVoiceLikeChannelType(channel.type)) return false;
 				if (userVoiceState?.channel_id === channel.id) return false;
 				return Permission.can(Permissions.CONNECT, {guildId, channelId: channel.id});
 			})
@@ -362,6 +398,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 		const voiceActions: Array<VoiceParticipantMenuLeafItem> = [];
 		const relationshipActions: Array<MenuItemType> = [];
 		const moderationActions: Array<MenuItemType | MenuCheckboxType> = [];
+		const stageActions: Array<MenuItemType> = [];
 		const advancedActions: Array<VoiceParticipantMenuLeafItem> = [];
 		const createCopyDeviceIdAction = (targetConnectionId: string): MenuItemType => ({
 			icon: (
@@ -386,10 +423,10 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 			onChange: (value: number) => {
 				ParticipantVolume.setVolume(user.id, value);
 				if (isTargetInLocalVoiceRoom) {
-					MediaEngine.applyLocalAudioPreferencesForUser(user.id);
+					VoiceRuntime.engine?.applyLocalAudioPreferencesForUser(user.id);
 				}
 			},
-			onFormat: (value: number) => formatRoundedPercentage(i18n.locale, value),
+			onFormat: (value: number) => formatRoundedPercentage(getFormattingLocale(), value),
 			factoryDefaultValue: 100,
 		});
 		const buildConnectionVolumeSlider = (targetConnectionId: string): MenuSliderType => ({
@@ -400,10 +437,10 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 			onChange: (value: number) => {
 				ParticipantVolume.setConnectionVolume(targetConnectionId, value);
 				if (isTargetInLocalVoiceRoom) {
-					MediaEngine.applyLocalAudioPreferencesForUser(user.id);
+					VoiceRuntime.engine?.applyLocalAudioPreferencesForUser(user.id);
 				}
 			},
-			onFormat: (value: number) => formatRoundedPercentage(i18n.locale, value),
+			onFormat: (value: number) => formatRoundedPercentage(getFormattingLocale(), value),
 			factoryDefaultValue: 100,
 		});
 		const buildVolumeControls = (targetConnectionId?: string): Array<MenuSliderType> => {
@@ -427,7 +464,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 					minValue: 0,
 					maxValue: 200,
 					onChange: (value: number) => EntranceSoundListenerPrefs.setVolume(user.id, value),
-					onFormat: (value: number) => formatRoundedPercentage(i18n.locale, value),
+					onFormat: (value: number) => formatRoundedPercentage(getFormattingLocale(), value),
 					factoryDefaultValue: 100,
 				},
 			],
@@ -468,7 +505,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 			},
 		});
 		const connectionParticipant = connectionId
-			? MediaEngine.getParticipantByUserIdAndConnectionId(user.id, connectionId)
+			? VoiceRuntime.getParticipantByUserIdAndConnectionId(user.id, connectionId)
 			: null;
 		const isCameraLive =
 			source.kind === 'camera' && Boolean(connectionParticipant?.isCameraEnabled || connectionVoiceState?.self_video);
@@ -479,11 +516,12 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 		const shouldShowFocus = focusSource !== undefined && (surface === 'call-tile' || surface === 'participant-list');
 		if (shouldShowFocus && connectionId && isTargetInLocalVoiceRoom) {
 			const identity = buildVoiceParticipantIdentity(user.id, connectionId);
-			const liveKitFocusSource = focusSource === 'screen-share' ? Track.Source.ScreenShare : Track.Source.Camera;
+			const liveKitFocusSource =
+				focusSource === 'screen-share' ? VoiceTrackSource.ScreenShare : VoiceTrackSource.Camera;
 			const isFocused =
 				pinnedParticipantIdentity === identity &&
 				(pinnedParticipantSource == null || pinnedParticipantSource === liveKitFocusSource);
-			const allStates = MediaEngine.getAllVoiceStates();
+			const allStates = VoiceRuntime.getAllVoiceStates();
 			let connectionCount = 0;
 			Object.values(allStates).forEach((guildData) => {
 				Object.values(guildData).forEach((channelData) => {
@@ -560,7 +598,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 					ModalCommands.pushAfterBottomSheetClose(
 						onClose,
 						modal(() => (
-							<CameraPreviewModalInRoom data-flx="ui.action-menu.items.voice-participant-menu-data.on-click.camera-preview-modal-in-room" />
+							<LazyCameraPreviewModalInRoom data-flx="ui.action-menu.items.voice-participant-menu-data.on-click.camera-preview-modal-in-room" />
 						)),
 					);
 				},
@@ -593,7 +631,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 				onClick: isBlocked ? handleOpenBlockedDm : handleMessage,
 			});
 		}
-		if (!isCurrentUser && !friendsDisabled && relationshipType === RelationshipTypes.FRIEND) {
+		if (!isStageTarget && !isCurrentUser && !friendsDisabled && relationshipType === RelationshipTypes.FRIEND) {
 			relationshipActions.push({
 				icon: (
 					<ChangeNicknameIcon
@@ -615,7 +653,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 				},
 			});
 		}
-		if (!isCurrentUser && !user.bot && !hasActiveDirectCall && !directMessagesDisabled) {
+		if (!isStageTarget && !isCurrentUser && !user.bot && !hasActiveDirectCall && !directMessagesDisabled) {
 			primaryActions.push({
 				icon: (
 					<VoiceCallIcon size={16} data-flx="ui.action-menu.items.voice-participant-menu-data.groups.voice-call-icon" />
@@ -630,7 +668,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 				},
 			});
 		}
-		if (!isCurrentUser) {
+		if (!isStageTarget && !isCurrentUser) {
 			primaryActions.push({
 				icon: (
 					<AddNoteIcon size={16} data-flx="ui.action-menu.items.voice-participant-menu-data.groups.add-note-icon" />
@@ -674,7 +712,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 			const selfRootActions: Array<MenuItemType | MenuCheckboxType> = [];
 			const canUseCurrentConnectionAsRoot = !isParentGroupedItem || groupContainsLocalConnection;
 			const useConnectionSpecificControls =
-				connectionId !== undefined && (isGroupedItem || connectionId !== MediaEngine.connectionId);
+				connectionId !== undefined && (isGroupedItem || connectionId !== VoiceRuntime.connectionId);
 			if (useConnectionSpecificControls) {
 				const isSelfMuted = VoiceStateCommands.getSelfMuteForConnection(connectionId);
 				const isSelfDeafened = connectionVoiceState?.self_deaf ?? false;
@@ -842,9 +880,11 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 					label: i18n._(isGroupedItem ? VOICE_DISCONNECT_DEVICE_DESCRIPTOR : VOICE_DISCONNECT_DESCRIPTOR),
 					onClick: async () => {
 						if (isCurrentDevice) {
-							await MediaEngine.disconnectFromVoiceChannel('user');
+							await VoiceRuntime.engine?.disconnectFromVoiceChannel('user');
 						} else if (targetGuildId) {
-							MediaEngine.disconnectRemoteDevice(targetGuildId, targetConnectionId);
+							VoiceRuntime.withEngine('action', (engine) =>
+								engine.disconnectRemoteDevice(targetGuildId, targetConnectionId),
+							);
 						}
 						onClose();
 					},
@@ -872,11 +912,11 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 					onChange: (checked: boolean) => {
 						ParticipantVolume.setLocalMute(user.id, checked);
 						if (isTargetInLocalVoiceRoom) {
-							MediaEngine.applyLocalAudioPreferencesForUser(user.id);
+							VoiceRuntime.engine?.applyLocalAudioPreferencesForUser(user.id);
 						}
 					},
 				},
-				buildEntranceSoundControls(),
+				...(isStageTarget ? [] : [buildEntranceSoundControls()]),
 			);
 			if (isTargetInLocalVoiceRoom && connectionId && source.kind === 'camera') {
 				mediaActions.push({
@@ -889,7 +929,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 					label: i18n._(DISABLE_VIDEO_LOCALLY_DESCRIPTOR),
 					checked: isVideoDisabled,
 					onChange: (checked: boolean) => {
-						const activeCallId = MediaEngine.connectionId;
+						const activeCallId = VoiceRuntime.connectionId;
 						if (!activeCallId) {
 							const error = new Error('Cannot toggle local video without an active voice connection');
 							logger.error('Voice participant menu action invoked without connection id', {
@@ -899,7 +939,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 							});
 							throw error;
 						}
-						MediaEngine.setLocalVideoDisabled(participantIdentity, checked);
+						VoiceRuntime.engine?.setLocalVideoDisabled(participantIdentity, checked);
 					},
 				});
 			}
@@ -1011,7 +1051,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 			const hasManageNicknamesPermission = Permission.can(Permissions.MANAGE_NICKNAMES, {guildId});
 			const canManageNicknames =
 				(isCurrentUser && hasChangeNicknamePermission) || (!isCurrentUser && hasManageNicknamesPermission);
-			if (canManageNicknames && !isCurrentUser) {
+			if (canManageNicknames && !isCurrentUser && !isStageTarget) {
 				guildActions.push({
 					icon: (
 						<ChangeNicknameIcon
@@ -1099,7 +1139,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 					case RelationshipTypes.BLOCKED:
 						break;
 					default:
-						if (!user.bot && canPerform(Users.currentUser, TierGatedActions.FRIEND_REQUEST).allowed) {
+						if (!isStageTarget && !user.bot && canPerform(Users.currentUser, TierGatedActions.FRIEND_REQUEST).allowed) {
 							nextRelationshipActions.push({
 								icon: (
 									<SendFriendRequestIcon
@@ -1155,9 +1195,94 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 						danger: true,
 					});
 				}
+				nextRelationshipActions.push({
+					icon: (
+						<ReportMessageIcon
+							size={16}
+							data-flx="ui.action-menu.items.voice-participant-menu-data.groups.report-message-icon"
+						/>
+					),
+					label: i18n._(REPORT_PARTICIPANT_DESCRIPTOR),
+					onClick: () => {
+						ModalCommands.runAfterBottomSheetClose(onClose, () =>
+							openReportUserProfileModal({user, guildId: guildId ?? undefined}),
+						);
+					},
+					danger: true,
+				});
 			}
 			if (nextRelationshipActions.length > 0) {
 				relationshipActions.push(...nextRelationshipActions);
+			}
+		}
+		if (guildId && isStageTarget && stageTargetChannel) {
+			const stageChannelId = stageTargetChannel.id;
+			const listening = stageTargetRole === 'audience' || stageTargetRole === 'requesting';
+			if (!isCurrentUser && canManageTargetStage && listening) {
+				stageActions.push({
+					icon: (
+						<MicrophoneIcon
+							size={16}
+							weight="fill"
+							data-flx="ui.action-menu.items.voice-participant-menu-data.groups.stage-invite-icon"
+						/>
+					),
+					label: i18n._(INVITE_TO_SPEAK_DESCRIPTOR),
+					onClick: () => {
+						onClose();
+						void StageCommands.bringToStage(guildId, stageChannelId, user.id);
+					},
+				});
+			}
+			if (isCurrentUser && canManageTargetStage && (listening || stageTargetRole === 'invited')) {
+				stageActions.push({
+					icon: (
+						<MicrophoneStageIcon
+							size={16}
+							weight="fill"
+							data-flx="ui.action-menu.items.voice-participant-menu-data.groups.stage-speak-icon"
+						/>
+					),
+					label: i18n._(SPEAK_ON_STAGE_DESCRIPTOR),
+					onClick: () => {
+						onClose();
+						void StageCommands.speakOnStage(guildId, stageChannelId);
+					},
+				});
+			}
+			if (!isCurrentUser && canManageTargetStage && stageTargetRole === 'invited') {
+				stageActions.push({
+					icon: (
+						<XIcon
+							size={16}
+							weight="bold"
+							data-flx="ui.action-menu.items.voice-participant-menu-data.groups.stage-cancel-invite-icon"
+						/>
+					),
+					label: i18n._(CANCEL_INVITE_DESCRIPTOR),
+					onClick: () => {
+						onClose();
+						void StageCommands.moveToAudience(guildId, stageChannelId, user.id);
+					},
+				});
+			}
+			if (stageTargetRole === 'speaker' && (isCurrentUser || canManageTargetStage)) {
+				stageActions.push({
+					icon: (
+						<HeadphonesIcon
+							size={16}
+							weight="fill"
+							data-flx="ui.action-menu.items.voice-participant-menu-data.groups.stage-move-to-audience-icon"
+						/>
+					),
+					label: i18n._(MOVE_TO_AUDIENCE_DESCRIPTOR),
+					onClick: () => {
+						onClose();
+						void (isCurrentUser
+							? StageCommands.moveSelfToAudience(guildId, stageChannelId)
+							: StageCommands.moveToAudience(guildId, stageChannelId, user.id));
+					},
+				});
 			}
 		}
 		if (guildId && member) {
@@ -1218,7 +1343,9 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 							data-flx="ui.action-menu.items.voice-participant-menu-data.groups.disconnect-icon--4"
 						/>
 					),
-					label: i18n._(connectionId ? VOICE_DISCONNECT_DEVICE_DESCRIPTOR : VOICE_DISCONNECT_DESCRIPTOR),
+					label: i18n._(
+						connectionId && !isStageTarget ? VOICE_DISCONNECT_DEVICE_DESCRIPTOR : VOICE_DISCONNECT_DESCRIPTOR,
+					),
 					onClick: async () => {
 						try {
 							await GuildMemberCommands.update(guildId, user.id, {
@@ -1348,6 +1475,7 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 				TextCopyCommands.copy(i18n, user.id, true);
 			},
 		});
+		if (stageActions.length > 0) menuGroups.unshift({items: stageActions});
 		if (!isCurrentUser && volumeActions.length > 0) menuGroups.push({items: volumeActions});
 		const participantActions: Array<VoiceParticipantMenuLeafItem> = [
 			...voiceActions,
@@ -1369,6 +1497,10 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 		user,
 		guildId,
 		connectionId,
+		isStageTarget,
+		stageTargetChannel,
+		canManageTargetStage,
+		stageTargetRole,
 		surface,
 		source,
 		isCurrentUser,
@@ -1438,5 +1570,6 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 		hasMultipleConnections,
 		voiceChannels,
 		hasVoiceChannels: voiceChannels.length > 0,
+		isStageTarget,
 	};
 }

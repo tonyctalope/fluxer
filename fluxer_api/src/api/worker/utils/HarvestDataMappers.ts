@@ -2,6 +2,7 @@
 
 import type {GuildID, UserID} from '@app/api/BrandedTypes';
 import {Config} from '@app/api/Config';
+import {parseOAuthConnectionIdentifier} from '@app/api/connection/ConnectionProviders';
 import type {UserConnectionRow} from '@app/api/database/types/ConnectionTypes';
 import type {
 	OperatorPassCertificateRow,
@@ -37,6 +38,7 @@ import type {WebAuthnCredential} from '@app/api/models/WebAuthnCredential';
 import {mapStorePurchaseToResponse} from '@app/api/store_billing/StoreBillingMappers';
 import {resolveSessionClientInfo} from '@app/api/utils/SessionClientIdentity';
 import {getAnimatedAssetExtension} from '@app/api/worker/utils/AssetArchiveHelpers';
+import {ConnectionTypes} from '@fluxer/constants/src/ConnectionConstants';
 import {PremiumFlags} from '@fluxer/constants/src/UserConstants';
 import {
 	decodeSyncedPreferencesLenient,
@@ -89,6 +91,8 @@ interface ArchivedUserSettings {
 	}>;
 	afk_timeout: number;
 	time_format: UserSettings['timeFormat'];
+	regional_format: UserSettings['regionalFormat'];
+	timestamp_format: UserSettings['timestampFormat'];
 	suppress_unprivileged_self_mentions: boolean;
 	suppress_unprivileged_self_mentions_bypass_user_ids: Array<string>;
 	staff_dm_access_user_ids: Array<string>;
@@ -116,6 +120,7 @@ interface UserDataJsonParams {
 	webAuthnCredentials: Array<WebAuthnCredential>;
 	mfaBackupCodes: Array<MfaBackupCode>;
 	recoveryKitCreatedAt: Date | null;
+	extensionSections: Record<string, unknown>;
 	createdGiftCodes: Array<GiftCode>;
 	payments: Array<Payment>;
 	storePurchases: Array<StorePurchaseRow>;
@@ -135,9 +140,7 @@ interface UserDataJsonParams {
 		channel_id: bigint;
 		sort_order: number;
 	}>;
-	authorizedIps: Array<{
-		ip: string;
-	}>;
+	authorizedNetworks: Array<{lastUsedAt: Date}>;
 	activityData: {
 		last_active_at: Date | null;
 		last_active_ip: string | null;
@@ -209,16 +212,16 @@ export function mapOAuthApplication(app: Application) {
 }
 
 export function mapSecurityData(params: {
-	authorizedIps: Array<{
-		ip: string;
-	}>;
+	authorizedNetworks: Array<{lastUsedAt: Date}>;
 	activityData: {
 		last_active_at: Date | null;
 		last_active_ip: string | null;
 	};
 }) {
 	return {
-		authorized_ips: params.authorizedIps,
+		authorized_login_locations: params.authorizedNetworks.map((network) => ({
+			last_used_at: network.lastUsedAt.toISOString(),
+		})),
 		activity_tracking: {
 			last_active_at: params.activityData.last_active_at?.toISOString() ?? null,
 			last_active_ip: params.activityData.last_active_ip,
@@ -251,6 +254,7 @@ export function buildUserDataJson(params: UserDataJsonParams) {
 		webAuthnCredentials,
 		mfaBackupCodes,
 		recoveryKitCreatedAt,
+		extensionSections,
 		createdGiftCodes,
 		payments,
 		storePurchases,
@@ -267,10 +271,11 @@ export function buildUserDataJson(params: UserDataJsonParams) {
 		oauthClients,
 		connections,
 		pinnedDms,
-		authorizedIps,
+		authorizedNetworks,
 		activityData,
 	} = params;
 	const responseFields = {
+		...extensionSections,
 		user: {
 			id: user.id.toString(),
 			username: user.username,
@@ -292,6 +297,8 @@ export function buildUserDataJson(params: UserDataJsonParams) {
 			pronouns: user.pronouns,
 			accent_color: user.accentColor,
 			date_of_birth: user.dateOfBirth,
+			age_range: user.attestedAgeFloor,
+			age_range_received_at: user.ageAttestedAt?.toISOString() ?? null,
 			locale: user.locale,
 			flags: user.flags.toString(),
 			premium_type: user.premiumType,
@@ -387,6 +394,8 @@ export function buildUserDataJson(params: UserDataJsonParams) {
 			})),
 			afk_timeout: userSettings.afkTimeout,
 			time_format: userSettings.timeFormat,
+			regional_format: userSettings.regionalFormat,
+			timestamp_format: userSettings.timestampFormat,
 			suppress_unprivileged_self_mentions: userSettings.suppressUnprivilegedSelfMentions,
 			suppress_unprivileged_self_mentions_bypass_user_ids: Array.from(
 				userSettings.suppressUnprivilegedSelfMentionBypassUserIds,
@@ -670,6 +679,10 @@ export function buildUserDataJson(params: UserDataJsonParams) {
 		connections: connections.map((connection) => ({
 			id: connection.connection_id,
 			type: connection.connection_type,
+			provider_id:
+				connection.connection_type === ConnectionTypes.OAUTH
+					? (parseOAuthConnectionIdentifier(connection.identifier)?.providerId ?? null)
+					: null,
 			identifier: connection.identifier,
 			name: connection.name,
 			verified: connection.verified,
@@ -683,6 +696,6 @@ export function buildUserDataJson(params: UserDataJsonParams) {
 			channel_id: pin.channel_id.toString(),
 			sort_order: pin.sort_order,
 		})),
-		...mapSecurityData({authorizedIps, activityData}),
+		...mapSecurityData({authorizedNetworks, activityData}),
 	};
 }

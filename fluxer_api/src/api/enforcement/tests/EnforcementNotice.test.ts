@@ -21,6 +21,7 @@ import {afterEach, describe, expect, it} from 'vitest';
 
 const REPORT_REFERENCE = {
 	target: 'user',
+	concern: 'other',
 	reportedAt: new Date('2026-10-24T18:12:00Z'),
 	username: 'example',
 	communityName: '',
@@ -54,12 +55,14 @@ function decision(overrides: Partial<EnforcementDecisionRow> = {}): EnforcementD
 		payment_at: null,
 		report_ids: new Set([REPORT_ID]),
 		decided_by: STAFF_ID,
+		supersedes: null,
 		created_at: CREATED_AT,
 		status: 'active',
 		end_outcome: null,
 		ended_at: null,
 		ended_by: null,
 		end_statement: null,
+		superseded_by: null,
 		notice_status: 'sent',
 		notice_channels: new Set(['email']),
 		notice_locale: 'en-US',
@@ -195,6 +198,21 @@ describe('buildEnforcementNotice', () => {
 		for (const secret of [STAFF_ID.toString(), REPORT_ID.toString(), '127.0.0.1', 'NCMEC', 'police', 'hash']) {
 			expect(rendered).not.toContain(secret);
 		}
+	});
+
+	it('shows channel and community names in the system message as written', () => {
+		const name = '[x](https://example.org)';
+		const row = KINDS.suspension!;
+		const evidence: Array<EvidenceMessageLocation> = [
+			{
+				locationKey: '20',
+				location: {type: 'channel', channelName: name, communityName: name},
+				timestamp: new Date('2026-10-01T09:00:00.000Z'),
+			},
+		];
+		const text = renderNoticeText(row, notice(row, evidence), 'en-US');
+		expect(text).not.toContain('](https://example.org)');
+		expect(text).toContain('\\[x\\]\\(https://example.org\\)');
 	});
 
 	it('renders legacy restrictions from the user row', () => {

@@ -18,6 +18,7 @@ import {
 import type {MessageSearchService} from '@app/api/channel/services/message/MessageSearchService';
 import type {MessageValidationService} from '@app/api/channel/services/message/MessageValidationService';
 import {isPersonalNotesChannelId} from '@app/api/channel/services/PersonalNotesChannelRepair';
+import {SYSTEM_USER_ID} from '@app/api/constants/Core';
 import type {ThreadViewer} from '@app/api/experiment/ChannelThreadsGate';
 import type {GuildAuditLogService} from '@app/api/guild/GuildAuditLogService';
 import type {IPurgeQueue} from '@app/api/infrastructure/CachePurgeQueue';
@@ -92,6 +93,12 @@ export class MessageDeleteService {
 		this.guildAuditLogService = deps.guildAuditLogService;
 	}
 
+	async deleteSystemGuildMessage(channel: Channel, message: Message): Promise<void> {
+		if (message.authorId !== SYSTEM_USER_ID) return;
+		await this.finishDelete(channel, message);
+		this.deps.searchService.deleteMessageIndex(message.id);
+	}
+
 	async deleteMessage({
 		userId,
 		viewer,
@@ -137,7 +144,7 @@ export class MessageDeleteService {
 				.withReason(auditLogReason ?? null)
 				.commit();
 		}
-		await this.deps.searchService.deleteMessageIndex(messageId);
+		this.deps.searchService.deleteMessageIndex(messageId);
 	}
 
 	async deleteWebhookMessage({
@@ -156,12 +163,9 @@ export class MessageDeleteService {
 			throw new CannotExecuteOnDmError();
 		}
 		const message = await this.deps.channelRepository.messages.getMessage(channelId, messageId);
-		if (!message) throw new UnknownMessageError();
-		if (message.webhookId !== webhook.id) {
-			throw new MissingPermissionsError();
-		}
+		if (message?.webhookId !== webhook.id) throw new UnknownMessageError();
 		await this.finishDelete(channel, message);
-		await this.deps.searchService.deleteMessageIndex(messageId);
+		this.deps.searchService.deleteMessageIndex(messageId);
 	}
 
 	private async decrementThreadMessageCount(channel: Channel, messageIds: Array<MessageID>): Promise<void> {
@@ -229,7 +233,7 @@ export class MessageDeleteService {
 				.withReason(auditLogReason ?? null)
 				.commit();
 		}
-		await this.deps.searchService.deleteMessagesIndex(messageIds);
+		this.deps.searchService.deleteMessagesIndex(messageIds);
 	}
 
 	async purgePersonalNotesMessages({
@@ -259,7 +263,7 @@ export class MessageDeleteService {
 			);
 			await this.deps.channelRepository.messages.bulkDeleteMessages(channelId, messageIds);
 			await dispatchMessageDeleteBulk({gatewayService: this.deps.gatewayService, channel, messageIds});
-			await this.deps.searchService.deleteMessagesIndex(messageIds);
+			this.deps.searchService.deleteMessagesIndex(messageIds);
 			totalDeleted += messages.length;
 			if (messages.length < PAGE_SIZE) break;
 			beforeMessageId = messages[messages.length - 1].id;
@@ -315,7 +319,7 @@ export class MessageDeleteService {
 							mode: 'source_deleted',
 							channel,
 						});
-						await this.deps.searchService.deleteMessagesIndex(messageIds);
+						this.deps.searchService.deleteMessagesIndex(messageIds);
 					}
 					if (inWindow.length < messages.length || messages.length < batchSize) break;
 					beforeMessageId = messages[messages.length - 1].id;

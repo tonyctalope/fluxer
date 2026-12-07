@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {isGuardedAttachmentUrl} from '@app/api/attachment/AttachmentPublicUrl';
 import {stripOwnAttachmentSignature} from '@app/api/attachment/AttachmentUrls';
 import {
 	type ChannelID,
@@ -13,7 +14,6 @@ import {
 	type WebhookID,
 	type WebhookToken,
 } from '@app/api/BrandedTypes';
-import {Config} from '@app/api/Config';
 import type {ChannelRepository} from '@app/api/channel/ChannelRepository';
 import type {MessageRequest, MessageUpdateRequest} from '@app/api/channel/MessageTypes';
 import {withChannelFollowLock} from '@app/api/channel/services/ChannelFollowers';
@@ -25,7 +25,7 @@ import {
 	channelToContentWarningView,
 	guildResponseToContentWarningView,
 } from '@app/api/channel/utils/EffectiveContentWarning';
-import {isTainted, type ThreadViewer, viewerActive} from '@app/api/experiment/ChannelThreadsGate';
+import {isTainted, type ThreadViewer, userViewerActive} from '@app/api/experiment/ChannelThreadsGate';
 import type {GuildAuditLogService} from '@app/api/guild/GuildAuditLogService';
 import type {GuildService} from '@app/api/guild/services/GuildService';
 import type {AvatarService} from '@app/api/infrastructure/AvatarService';
@@ -33,6 +33,7 @@ import {contentModerationService} from '@app/api/infrastructure/ContentModeratio
 import type {IGatewayService} from '@app/api/infrastructure/IGatewayService';
 import type {IMediaService} from '@app/api/infrastructure/IMediaService';
 import type {ISnowflakeService} from '@app/api/infrastructure/ISnowflakeService';
+import {hostedMediaBaseUrl} from '@app/api/instance/HostedMedia';
 import {Logger} from '@app/api/Logger';
 import type {LimitConfigService} from '@app/api/limits/LimitConfigService';
 import {resolveLimitSafe} from '@app/api/limits/LimitConfigUtils';
@@ -51,12 +52,12 @@ import {AuditLogActionType} from '@fluxer/constants/src/AuditLogActionType';
 import {
 	CHANNEL_FOLLOW_TARGET_TYPES,
 	ChannelTypes,
-	GUILD_TEXT_BASED_CHANNEL_TYPES,
 	Permissions,
 	WebhookTypes,
 } from '@fluxer/constants/src/ChannelConstants';
 import type {LimitKey} from '@fluxer/constants/src/LimitConfigMetadata';
 import {MAX_WEBHOOKS_PER_CHANNEL, MAX_WEBHOOKS_PER_GUILD} from '@fluxer/constants/src/LimitConstants';
+import {WEBHOOK_CHANNEL_TYPES} from '@fluxer/constants/src/ThreadConstants';
 import {ValidationErrorCodes} from '@fluxer/constants/src/ValidationErrorCodes';
 import {ChannelAlreadyFollowedError} from '@fluxer/errors/src/domains/channel/ChannelAlreadyFollowedError';
 import {InvalidFollowTargetChannelError} from '@fluxer/errors/src/domains/channel/InvalidFollowTargetChannelError';
@@ -161,9 +162,9 @@ const WEBHOOK_AUDIT_ACTIONS = {
 } as const;
 
 const WEBHOOK_AVATAR_MISSING_CACHE_VALUE = '__fluxer_webhook_avatar_missing__';
-const HOSTED_WEBHOOK_AVATAR_URLS = {
-	github: 'https://fluxer.app/static/img/app-webhook-github.2d0319169a3aee33.webp',
-	instatus: 'https://fluxer.app/static/img/app-webhook-instatus.22ad5aee16da872c.webp',
+const HOSTED_WEBHOOK_AVATAR_FILES = {
+	github: 'app-webhook-github.2d0319169a3aee33.webp',
+	instatus: 'app-webhook-instatus.22ad5aee16da872c.webp',
 } as const;
 
 export class WebhookService {
@@ -454,6 +455,13 @@ export class WebhookService {
 		service,
 	}: WebhookExecuteParams): Promise<Message> {
 		const {webhook, channel} = await this.getTokenAuthenticatedWebhookChannel({webhookId, token});
+		contentModerationService.scanText(data.username ?? null, {
+			userId: webhook.creatorId,
+			guildId: webhook.guildId,
+			channelId: webhook.channelId,
+			messageId: null,
+			surface: 'webhook',
+		});
 		const forumPost = this.resolveForumPost(channel, data);
 		if (channel.isThreadOnly()) {
 			if (service && threadId === undefined) throw new WebhookServiceForumUnsupportedError();
@@ -568,8 +576,7 @@ export class WebhookService {
 		if (!webhook.channelId) throw new UnknownChannelError();
 		const thread = await this.resolveWebhookThread(webhook, threadId);
 		const message = await this.channelRepository.messages.getMessage(thread?.id ?? webhook.channelId, messageId);
-		if (!message) throw new UnknownMessageError();
-		if (message.webhookId !== webhook.id) throw new MissingPermissionsError();
+		if (message?.webhookId !== webhook.id) throw new UnknownMessageError();
 		return message;
 	}
 
@@ -802,7 +809,7 @@ export class WebhookService {
 		viewer: ThreadViewer,
 		webhooks: Array<Webhook>,
 	): Promise<Array<Webhook>> {
-		if (viewerActive(viewer, guildId) || !(await isTainted(guildId))) return webhooks;
+		if (userViewerActive(viewer) || !(await isTainted(guildId))) return webhooks;
 		const channelIds = [...new Set(webhooks.flatMap((webhook) => (webhook.channelId ? [webhook.channelId] : [])))];
 		if (channelIds.length === 0) return webhooks;
 		const forumIds = new Set(
@@ -845,8 +852,7 @@ export class WebhookService {
 
 	private assertWebhookTargetChannel(channel: Channel): asserts channel is Channel & {guildId: GuildID} {
 		if (!channel.guildId) throw new UnknownChannelError();
-		if (GUILD_TEXT_BASED_CHANNEL_TYPES.has(channel.type)) return;
-		if (channel.isThreadOnly()) return;
+		if (WEBHOOK_CHANNEL_TYPES.has(channel.type)) return;
 		throw new UnknownChannelError();
 	}
 
@@ -904,7 +910,7 @@ export class WebhookService {
 		webhookId: WebhookID;
 		avatarUrl: string | null;
 	}): Promise<string | null> {
-		if (!requestedAvatarUrl) return null;
+		if (!requestedAvatarUrl || isGuardedAttachmentUrl(requestedAvatarUrl)) return null;
 		const avatarUrl = stripOwnAttachmentSignature(requestedAvatarUrl);
 		try {
 			const cacheKey = `webhook:${webhookId}:avatar:${avatarUrl}`;
@@ -951,10 +957,11 @@ export class WebhookService {
 		provider,
 	}: {
 		webhookId: WebhookID;
-		provider: keyof typeof HOSTED_WEBHOOK_AVATAR_URLS;
+		provider: keyof typeof HOSTED_WEBHOOK_AVATAR_FILES;
 	}): Promise<string | null> {
-		if (Config.instance.selfHosted) return null;
-		return this.getWebhookAvatar({webhookId, avatarUrl: HOSTED_WEBHOOK_AVATAR_URLS[provider]});
+		const base = hostedMediaBaseUrl();
+		if (base === null) return null;
+		return this.getWebhookAvatar({webhookId, avatarUrl: `${base}/${HOSTED_WEBHOOK_AVATAR_FILES[provider]}`});
 	}
 
 	private getWebhookMetadata(webhook: Webhook): Record<string, string> | undefined {

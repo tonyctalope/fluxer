@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import styles from '@app/features/channel/components/GuildMembersPage.module.css';
 import {VANITY_URL_DESCRIPTOR} from '@app/features/channel/components/guild_members_page/GuildMembersPageDescriptors';
 import {formatRecentOrFallback} from '@app/features/channel/components/guild_members_page/GuildMembersPageFormatting';
@@ -20,14 +19,13 @@ import {StatusAwareAvatar} from '@app/features/ui/components/StatusAwareAvatar';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import Users from '@app/features/user/state/Users';
 import * as AvatarUtils from '@app/features/user/utils/AvatarUtils';
+import {getFormattedDateTime} from '@app/features/user/utils/DateFormatting';
 import * as NicknameUtils from '@app/features/user/utils/NicknameUtils';
 import {JoinSourceTypes} from '@fluxer/constants/src/GuildConstants';
-import {filterDisplayRoles} from '@fluxer/constants/src/RoleDisplayUtils';
 import {msg} from '@lingui/core/macro';
 import {Trans, useLingui} from '@lingui/react/macro';
 import {CrownIcon, DotsThreeVerticalIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
-import {DateTime} from 'luxon';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
 import {useCallback, useMemo} from 'react';
@@ -98,24 +96,21 @@ export const MemberTableRow: React.FC<MemberTableRowProps> = observer(
 		const roles = Guilds.getGuildRoles(guildId);
 		const memberRoles = useMemo(() => {
 			const roleIds = member ? Array.from(member.roles) : data.roleIds;
-			return filterDisplayRoles(
-				roleIds.map((id) => roles.find((r) => r.id === id)).filter((r): r is GuildRole => r != null),
-				RuntimeConfig.hiddenRoleIds,
-			).sort((a, b) => b.position - a.position);
+			return roleIds
+				.map((id) => roles.find((r) => r.id === id))
+				.filter((r): r is GuildRole => r != null)
+				.sort((a, b) => b.position - a.position);
 		}, [member, data.roleIds, roles]);
 		const topRole = memberRoles[0];
 		const extraRolesCount = memberRoles.length - 1;
 		const joinedAt = member?.joinedAt ?? data.joinedAt;
 		const joinedAtRelative = useMemo(() => formatRecentOrFallback(joinedAt, i18n), [joinedAt, i18n.locale]);
-		const joinedAtAbsolute = useMemo(() => DateTime.fromJSDate(joinedAt).toFormat('d LLLL yyyy, HH:mm'), [joinedAt]);
+		const joinedAtAbsolute = getFormattedDateTime(joinedAt);
 		const userCreatedAtRelative = useMemo(
 			() => formatRecentOrFallback(data.userCreatedAt, i18n),
 			[data.userCreatedAt, i18n.locale],
 		);
-		const userCreatedAtAbsolute = useMemo(
-			() => DateTime.fromJSDate(data.userCreatedAt).toFormat('d LLLL yyyy, HH:mm'),
-			[data.userCreatedAt],
-		);
+		const userCreatedAtAbsolute = getFormattedDateTime(data.userCreatedAt);
 		const sourceInviteCode = data.sourceInviteCode;
 		const joinSourceType = data.joinSourceType;
 		const inviterId = data.inviterId;

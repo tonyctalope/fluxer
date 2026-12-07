@@ -5,6 +5,7 @@ import {
 	type DesktopTroubleshootingSettings,
 	type DesktopWindowBehaviorSettings,
 	getDesktopWindowBehaviorSettings,
+	isMonochromeTrayIconTone,
 	rememberInstanceProductName,
 	setDesktopWindowBehaviorSettings,
 	setPrebootTheme,
@@ -30,7 +31,7 @@ import {
 	updateTrayRuntimeState,
 } from '@electron/main/DesktopTray';
 import {getDesktopUpdateState, observeDesktopUpdateState, startDesktopUpdate} from '@electron/main/DesktopUpdateGate';
-import {DownloadChecksumError, downloadFile} from '@electron/main/FileDownloads';
+import {DownloadChecksumError} from '@electron/main/FileDownloads';
 import {getGatewayOriginRegistry} from '@electron/main/GatewayOriginRegistry';
 import {retryBlockedGlobalShortcutHooks} from '@electron/main/GlobalShortcutsIpc';
 import {setDirectMessagesAvailable} from '@electron/main/JumpList';
@@ -40,6 +41,7 @@ import {
 	readLinuxAppearance,
 	subscribeLinuxAppearance,
 } from '@electron/main/LinuxAppearance';
+import {setLinuxLauncherBadge} from '@electron/main/LinuxLauncherBadge';
 import {refreshTccStatus, registerMacTccIpcHandlers} from '@electron/main/MacTcc';
 import {setNativeStrings} from '@electron/main/MainI18n';
 import {copyRemoteFileToClipboard, parseClipboardWriteFileOptions} from '@electron/main/MediaClipboard';
@@ -62,6 +64,7 @@ import {
 	isPrivilegedRendererDocumentSender,
 	requirePrivilegedRendererDocumentSender,
 } from '@electron/main/PrivilegedRendererDocuments';
+import {saveDialogFilters, withDefaultExtension} from '@electron/main/SaveDialogFileType';
 import {getDesktopSelectedInstanceClient} from '@electron/main/SelectedInstanceFetch';
 import {getStreamerModeCaptureAppStatus} from '@electron/main/StreamerModeProcessDetection';
 import {
@@ -70,6 +73,7 @@ import {
 	releaseStreamingPriority,
 } from '@electron/main/StreamingPriority';
 import {registerThemeLocalFileHandlers} from '@electron/main/ThemeLocalFiles';
+import {downloadTrackedFile, registerTrackedDownloadsIpcHandlers} from '@electron/main/TrackedDownloads';
 import {
 	relaunchAndExit,
 	setHardwareAccelerationDisabled,
@@ -86,6 +90,7 @@ import {
 } from '@electron/main/VoiceDebugEventSinkPopout';
 import {
 	clearSavedWindowBounds,
+	closeWindowFromUser,
 	desktopTransparencyPendingRestart,
 	desktopUseNativeTitleBarPendingRestart,
 	focusQuickCssEditorWindow,
@@ -98,6 +103,7 @@ import {
 	setVoicePopoutAlwaysOnTop,
 	showWindow,
 } from '@electron/main/Window';
+import {isWindowShown} from '@electron/main/WindowShown';
 import {refreshWindowsBadgeOverlay, setWindowsBadgeOverlay} from '@electron/main/WindowsBadge';
 import {DESKTOP_DIRECT_MESSAGES_AVAILABLE_CHANNEL} from '@fluxer/desktop_ipc/src/DirectMessagesContract';
 import {DESKTOP_INSTANCE_PRODUCT_NAME_CHANNEL} from '@fluxer/desktop_ipc/src/InstanceProductNameContract';
@@ -130,8 +136,14 @@ function normalizeDesktopWindowBehaviorUpdate(value: unknown): Partial<DesktopWi
 	if (typeof value.coloredTrayIcon === 'boolean') {
 		update.coloredTrayIcon = value.coloredTrayIcon;
 	}
+	if (isMonochromeTrayIconTone(value.monochromeTrayIconTone)) {
+		update.monochromeTrayIconTone = value.monochromeTrayIconTone;
+	}
 	if (typeof value.darkTaskbarBadge === 'boolean') {
 		update.darkTaskbarBadge = value.darkTaskbarBadge;
+	}
+	if (typeof value.unreadLauncherBadge === 'boolean') {
+		update.unreadLauncherBadge = value.unreadLauncherBadge;
 	}
 	if (typeof value.minimizeToTray === 'boolean') {
 		update.minimizeToTray = value.minimizeToTray;
@@ -168,13 +180,23 @@ function getActiveMiddleClickAutoscroll(): boolean {
 	return process.platform === 'linux' && hasEnabledBlinkFeature(MIDDLE_CLICK_AUTOSCROLL_BLINK_FEATURE);
 }
 
+let lastUnreadBadge = 0;
+
+function launcherBadgeCount(badge: number): number {
+	if (badge !== UNREAD_BADGE_DOT) return badge;
+	return getDesktopWindowBehaviorSettings().unreadLauncherBadge ? 1 : 0;
+}
+
 function applyUnreadBadge(badge: number): void {
+	lastUnreadBadge = badge;
 	if (process.platform === 'win32') {
 		setWindowsBadgeOverlay(getMainWindow(), badge);
 	} else if (process.platform === 'darwin' && badge === UNREAD_BADGE_DOT) {
 		app.dock?.setBadge('•');
+	} else if (process.platform === 'linux') {
+		setLinuxLauncherBadge(launcherBadgeCount(badge));
 	} else {
-		app.setBadgeCount(Math.max(badge, 0));
+		app.setBadgeCount(launcherBadgeCount(badge));
 	}
 	setDesktopTrayUnreadBadge(badge);
 }
@@ -334,6 +356,7 @@ export function registerIpcHandlers(): void {
 		const nextSettings = setDesktopWindowBehaviorSettings(normalizeDesktopWindowBehaviorUpdate(settings));
 		applyDesktopWindowBehaviorSettings();
 		refreshWindowsBadgeOverlay(getMainWindow());
+		if (process.platform === 'linux') setLinuxLauncherBadge(launcherBadgeCount(lastUnreadBadge));
 		if (!nextSettings.showTrayIcon) {
 			const mainWindow = getMainWindow();
 			if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
@@ -372,10 +395,15 @@ export function registerIpcHandlers(): void {
 		}
 	});
 	ipcMain.on('window-close', (event) => {
-		BrowserWindow.fromWebContents(event.sender)?.close();
+		const window = BrowserWindow.fromWebContents(event.sender);
+		if (window) closeWindowFromUser(window);
 	});
 	ipcMain.handle('window-is-maximized', (event): boolean => {
 		return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
+	});
+	ipcMain.handle('window-is-shown', (event): boolean => {
+		const window = BrowserWindow.fromWebContents(event.sender);
+		return window ? isWindowShown(window) : true;
 	});
 
 	ipcMain.handle('popout:set-always-on-top', (_event, key: unknown, flag: unknown): boolean => {
@@ -444,12 +472,17 @@ export function registerIpcHandlers(): void {
 			try {
 				const result = await dialog.showSaveDialog(win, {
 					defaultPath: options.defaultPath,
+					filters: saveDialogFilters(options.defaultPath),
 				});
 				if (result.canceled || !result.filePath) {
 					return {success: false, canceled: true};
 				}
-				await downloadFile(options.url, result.filePath, {sha256: options.sha256});
-				return {success: true, path: result.filePath};
+				const filePath = withDefaultExtension(result.filePath, options.defaultPath);
+				const outcome = await downloadTrackedFile(event.sender, options.url, filePath, options.sha256);
+				if (outcome === 'canceled') {
+					return {success: false, canceled: true};
+				}
+				return {success: true, path: filePath};
 			} catch (error) {
 				if (error instanceof DownloadChecksumError) {
 					return {success: false, checksumMismatch: true, error: error.message};
@@ -458,12 +491,10 @@ export function registerIpcHandlers(): void {
 			}
 		},
 	);
+	registerTrackedDownloadsIpcHandlers();
 	ipcMain.handle('check-media-access', async (_event, type: MediaAccessType): Promise<string> => {
 		if (process.platform !== 'darwin') {
 			return 'granted';
-		}
-		if (type === 'audio-capture') {
-			return 'not-determined';
 		}
 		if (type === 'screen') {
 			return refreshTccStatus('screen-recording');
@@ -473,9 +504,6 @@ export function registerIpcHandlers(): void {
 	ipcMain.handle('request-media-access', async (_event, type: MediaAccessType): Promise<boolean> => {
 		if (process.platform !== 'darwin') {
 			return true;
-		}
-		if (type === 'audio-capture') {
-			return false;
 		}
 		if (type === 'screen') {
 			return (await refreshTccStatus('screen-recording')) === 'granted';
@@ -490,7 +518,6 @@ export function registerIpcHandlers(): void {
 			microphone: 'Privacy_Microphone',
 			camera: 'Privacy_Camera',
 			screen: 'Privacy_ScreenCapture',
-			'audio-capture': 'Privacy_AudioCapture',
 		};
 		await shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${privacyKeys[type]}`);
 	});
@@ -523,6 +550,7 @@ export function registerIpcHandlers(): void {
 		}
 	});
 	ipcMain.handle('get-accessibility-support-enabled', (): boolean => app.accessibilitySupportEnabled);
+	ipcMain.handle('system-locale-get', (): string => app.getSystemLocale());
 	app.on('accessibility-support-changed', (_event, accessibilitySupportEnabled) => {
 		const mainWindow = getMainWindow();
 		if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -603,6 +631,10 @@ export function registerGatewayTransportHandlers(): void {
 	for (const [channel, handler] of Object.entries(nativeGatewayTransport.ipcRoutes())) {
 		ipcMain.handle(channel, handler);
 	}
+}
+
+export function warmGatewayTransport(): void {
+	nativeGatewayTransport?.warm();
 }
 
 export function cleanupGatewayTransportHandlers(): void {

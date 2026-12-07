@@ -9,6 +9,7 @@ import RuntimeCrash from '@app/features/app/state/RuntimeCrash';
 import {resolveAccountInstanceLabel} from '@app/features/auth/AccountDisplayUtils';
 import AccountAccess from '@app/features/auth/state/AccountAccess';
 import Authentication from '@app/features/auth/state/Authentication';
+import {clearBootState} from '@app/features/boot_state/BootStateBridge';
 import Channels from '@app/features/channel/state/Channels';
 import ForumPosts from '@app/features/forum/state/ForumPosts';
 import ForumReadState from '@app/features/forum/state/ForumReadState';
@@ -117,7 +118,7 @@ export const GatewaySessionStartStatus = Object.freeze({
 
 export type GatewaySessionStartStatus = (typeof GatewaySessionStartStatus)[keyof typeof GatewaySessionStartStatus];
 
-export type GatewaySessionStartResult =
+type GatewaySessionStartResult =
 	| {
 			readonly status:
 				| typeof GatewaySessionStartStatus.STARTED
@@ -148,7 +149,7 @@ interface GatewayAuthenticationFailure {
 	readonly completion: Promise<void>;
 }
 
-export interface GatewaySessionStartOptions {
+interface GatewaySessionStartOptions {
 	readonly resume?: GatewayResumeSeed;
 }
 
@@ -214,7 +215,7 @@ export class PooledGatewayConnection {
 			this.handleReadyTimeout(generation, accountKey, error);
 		});
 		this.guildSubscriptions = new GatewayGuildSubscriptionSynchronizer({
-			getSocket: () => this.socket,
+			getSocket: () => (this.demotionHandover.isActive ? null : this.socket),
 			isReady: () => this.isReady,
 			getSessionId: () => this.sessionId,
 			getSelectedGuildId: () => selectForegroundActivationGuildId(),
@@ -359,6 +360,7 @@ export class PooledGatewayConnection {
 		this.isConnecting = false;
 		this.isReady = false;
 		this.sessionId = null;
+		this.guildSubscriptions.resetSocketTracking();
 		if (owner !== null) {
 			try {
 				owner.socket.reset(false);
@@ -381,6 +383,7 @@ export class PooledGatewayConnection {
 			owner.socket.removeAllListeners(event);
 		}
 		this.resumeListeners.dispose();
+		this.guildSubscriptions.resetSocketTracking();
 		this.demotionHandover.begin({
 			accountKey,
 			expectedUserId: account.userId,
@@ -432,6 +435,7 @@ export class PooledGatewayConnection {
 				this.handleGatewayDispatch(restore.socket, replayDelivery, accountKey, isCurrent);
 			}
 		}
+		this.flushPendingGuildSync();
 	}
 
 	preparePromotedForegroundReplay(): void {
@@ -463,11 +467,12 @@ export class PooledGatewayConnection {
 		LocalPresence.updatePresence();
 		const presence = LocalPresence.getGatewayPresence();
 		const compression: CompressionType = 'zstd-stream';
-		logger.info(`Using gateway compression: ${compression}`);
+		logger.debug(`Using gateway compression: ${compression}`);
 		let identifyFlags = 0;
 		identifyFlags |= GatewayIdentifyFlags.DEBOUNCE_MESSAGE_REACTIONS;
 		identifyFlags |= GatewayIdentifyFlags.CHANNEL_THREADS;
 		identifyFlags |= GatewayIdentifyFlags.GUILD_VISITS;
+		identifyFlags |= GatewayIdentifyFlags.STAGE_CHANNELS;
 		const initialGuildId = SelectedGuild.selectedGuildId ?? null;
 		this.guildSubscriptions.recordInitialGuild(initialGuildId);
 		const socket = new GatewaySocket(gatewayUrl, {
@@ -487,6 +492,7 @@ export class PooledGatewayConnection {
 			initialGuildId,
 			isMobileLayout: () => MobileLayout.isMobileLayout(),
 			geo: () => ({latitude: GeoIP.latitude, longitude: GeoIP.longitude}),
+			showsRestoredView: () => Initialization.isStale,
 			logName: gatewayLogName(accountKey),
 		});
 		this.installSocketWiring(socket, generation, accountKey);
@@ -576,6 +582,7 @@ export class PooledGatewayConnection {
 			this.connectionInterruption.restore();
 			return;
 		}
+		this.guildSubscriptions.resetSocketTracking();
 		if (newState === GatewayState.Disconnected) {
 			this.isReady = false;
 			this.rejectReadyWaiters(
@@ -586,7 +593,6 @@ export class PooledGatewayConnection {
 				),
 			);
 			SessionManager.handleConnectionFailed();
-			this.guildSubscriptions.resetSessionTracking();
 			this.connectionInterruption.disconnect();
 			return;
 		}
@@ -982,6 +988,7 @@ export class PooledGatewayConnection {
 	}
 
 	private async completeGatewayAuthenticationFailure(error: GatewayAuthenticationFailedError): Promise<void> {
+		const bootStateCleared = error.accountKey === null ? Promise.resolve() : clearBootState(error.accountKey);
 		const reset = resetClientState({reason: ResetClientStateReason.GATEWAY_AUTH_FAILURE, keepDrafts: true});
 		try {
 			LayerManager.closeAll();
@@ -990,7 +997,7 @@ export class PooledGatewayConnection {
 			logger.error('Failed to retire the gateway after authentication failure', error);
 		}
 		try {
-			await reset;
+			await Promise.all([reset, bootStateCleared]);
 		} catch (error) {
 			logger.error('Failed to clear client state after gateway authentication failure', error);
 		}

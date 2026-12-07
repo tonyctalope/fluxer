@@ -12,7 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 )
+
+func readOnlyDir(dir string) bool {
+	return errors.Is(syscall.Access(dir, 2), syscall.EROFS)
+}
 
 func Memory() (uint64, error) {
 	data, err := os.ReadFile("/proc/meminfo")
@@ -143,9 +148,16 @@ func socketOwner(inodes map[string]bool) string {
 				if err != nil {
 					return ""
 				}
-				return strings.TrimSpace(string(comm))
+				return strings.TrimSpace(strings.Map(dropControl, string(comm)))
 			}
 		}
 	}
 	return ""
+}
+
+func dropControl(r rune) rune {
+	if unicode.IsControl(r) {
+		return -1
+	}
+	return r
 }

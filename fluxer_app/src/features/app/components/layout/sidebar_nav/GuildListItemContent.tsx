@@ -94,8 +94,9 @@ export const GuildListItemContent = observer((props: GuildListItemContentProps) 
 				isMuted={state.isMuted}
 				mutedText={state.mutedText}
 				guildCounts={state.guildCounts}
-				currentLocale={state.currentLocale}
+				formattingLocale={state.formattingLocale}
 				voiceRows={state.voiceRows}
+				stageLines={state.stageLines}
 				navigationKeybind={state.navigationKeybind}
 				data-flx="app.sidebar-nav.guild-list-item-content.render-tooltip.guild-list-item-tooltip"
 			/>

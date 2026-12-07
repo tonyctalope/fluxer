@@ -45,12 +45,14 @@ export interface GuildRow {
 	rules_channel_id: ChannelID | null;
 	afk_channel_id: ChannelID | null;
 	afk_timeout: number;
+	max_stage_video_channel_users?: number | null;
 	disabled_operations: number;
 	member_count: number;
 	audit_logs_indexed_at: Date | null;
 	members_indexed_at: Date | null;
 	message_history_cutoff: Date | null;
 	invites_paused_until: Date | null;
+	planned_join_waves_until: Date | null;
 	version: number;
 }
 
@@ -85,12 +87,14 @@ export const GUILD_COLUMNS = [
 	'rules_channel_id',
 	'afk_channel_id',
 	'afk_timeout',
+	'max_stage_video_channel_users',
 	'disabled_operations',
 	'member_count',
 	'audit_logs_indexed_at',
 	'members_indexed_at',
 	'message_history_cutoff',
 	'invites_paused_until',
+	'planned_join_waves_until',
 	'version',
 ] as const satisfies ReadonlyArray<keyof GuildRow>;
 

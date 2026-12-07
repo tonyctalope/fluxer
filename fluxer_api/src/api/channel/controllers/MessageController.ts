@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {requireSudoMode} from '@app/api/auth/services/SudoVerificationService';
-import {createAttachmentID, createChannelID, createMessageID} from '@app/api/BrandedTypes';
+import {createAttachmentID, createChannelID, createMessageID, type GuildID} from '@app/api/BrandedTypes';
 import type {MessageRequest, MessageUpdateRequest} from '@app/api/channel/MessageTypes';
 import {parseMessageRequestBody} from '@app/api/channel/services/message/MessageRequestParser';
 import {isPersonalNotesChannelId} from '@app/api/channel/services/PersonalNotesChannelRepair';
 import {viewerFromCtx} from '@app/api/experiment/ChannelThreadsGate';
 import {DefaultUserOnly, LoginRequired} from '@app/api/middleware/AuthMiddleware';
+import {assertGuildAvailableForRequest} from '@app/api/middleware/GuildAvailabilityMiddleware';
 import {RateLimitMiddleware} from '@app/api/middleware/RateLimitMiddleware';
 import {MultipartUploadRoute} from '@app/api/middleware/RequestBodyLimitMiddleware';
 import {OpenAPI} from '@app/api/middleware/ResponseTypeMiddleware';
@@ -20,12 +21,14 @@ import {requireRequestClientIp} from '@app/api/utils/RequestClientIp';
 import {Validator} from '@app/api/Validator';
 import {TierGatedActions} from '@fluxer/constants/src/AccountTierConstants';
 import {SudoVerificationSchema} from '@fluxer/schema/src/domains/auth/AuthSchemas';
+import {TypingCooldownResponse} from '@fluxer/schema/src/domains/channel/ChannelSchemas';
 import {
 	ChannelIdMessageIdAttachmentIdParam,
 	ChannelIdMessageIdParam,
 	ChannelIdParam,
 } from '@fluxer/schema/src/domains/common/CommonParamSchemas';
 import {
+	AbortMultipartAttachmentUploadRequest,
 	CompleteMultipartAttachmentUploadRequest,
 	CompleteMultipartAttachmentUploadResponse,
 	PresignedAttachmentUploadRequest,
@@ -108,6 +111,23 @@ export function MessageController(app: HonoApp) {
 			const {requests} = ctx.req.valid('json');
 			const requestCache = ctx.get('requestCache');
 			const messageRequestService = ctx.get('messageRequestService');
+			const channelIds = new Set(requests.map((request) => createChannelID(request.channel_id)));
+			const channels = await Promise.all(
+				Array.from(channelIds, async (channelId) => {
+					const channel = await ctx.get('channelRepository').channelData.findUnique(channelId);
+					requestCache.channels.set(channelId, channel);
+					return channel;
+				}),
+			);
+			const guildIds = new Set<GuildID>();
+			for (const channel of channels) {
+				if (channel?.guildId) {
+					guildIds.add(channel.guildId);
+				}
+			}
+			await Promise.all(
+				Array.from(guildIds, (guildId) => assertGuildAvailableForRequest(ctx, guildId, ctx.get('user'))),
+			);
 			return ctx.json(
 				await messageRequestService.listMessagesBulk({
 					viewer: viewerFromCtx(ctx),
@@ -254,6 +274,33 @@ export function MessageController(app: HonoApp) {
 					uploads,
 				}),
 			});
+		},
+	);
+	app.post(
+		'/channels/:channel_id/attachments/abort',
+		RateLimitMiddleware(RateLimitConfigs.CHANNEL_ATTACHMENT_UPLOAD),
+		LoginRequired,
+		Validator('param', ChannelIdParam),
+		Validator('json', AbortMultipartAttachmentUploadRequest),
+		OpenAPI({
+			operationId: 'abort_multipart_message_attachment_uploads',
+			summary: 'Abort multipart attachment uploads',
+			responseSchema: null,
+			statusCode: 204,
+			security: ['botToken', 'bearerToken', 'sessionToken'],
+			tags: ['Channels', 'Messages'],
+			description:
+				'Aborts multipart attachment uploads that will not be completed, so their uploaded parts are discarded. Uploads that are unknown, already completed or not owned by the caller are ignored. Returns 204 No Content.',
+		}),
+		async (ctx) => {
+			const channelId = createChannelID(ctx.req.valid('param').channel_id);
+			const {uploads} = ctx.req.valid('json');
+			await ctx.get('channelService').attachments.abortMultipartAttachmentUploads({
+				userId: ctx.get('user').id,
+				channelId,
+				uploads,
+			});
+			return ctx.body(null, 204);
 		},
 	);
 	app.patch(
@@ -453,7 +500,7 @@ export function MessageController(app: HonoApp) {
 			security: ['botToken', 'bearerToken', 'sessionToken'],
 			tags: ['Channels', 'Messages'],
 			description:
-				'Deletes every message the caller has authored in the specified channel and in its threads, active and archived. When the channel is a thread, only that thread is cleared. Requires sudo mode verification. Returns 202 Accepted once matching messages have been removed.',
+				'Deletes every message the caller has authored in the specified channel and in its threads, active and archived. When the channel is a thread, only that thread is cleared. Requires sudo mode verification. Returns 202 Accepted and deletes the matching messages in the background.',
 		}),
 		async (ctx) => {
 			const user = ctx.get('user');
@@ -464,7 +511,7 @@ export function MessageController(app: HonoApp) {
 				.get('channelService')
 				.channelData.operations.getChannel({viewer: viewerFromCtx(ctx), userId, channelId});
 			await requireSudoMode(ctx, user, body);
-			await ctx.get('channelService').userMessageDeletion.deleteUserMessagesInScope(userId, {
+			await ctx.get('channelService').userMessageDeletion.enqueueDeleteUserMessagesInScope(userId, {
 				channelIds: [channelId],
 			});
 			return ctx.body(null, 202);
@@ -478,7 +525,7 @@ export function MessageController(app: HonoApp) {
 		OpenAPI({
 			operationId: 'indicate_typing',
 			summary: 'Indicate typing activity',
-			responseSchema: null,
+			responseSchema: TypingCooldownResponse,
 			statusCode: [200, 204],
 			security: ['botToken', 'bearerToken', 'sessionToken'],
 			tags: ['Channels', 'Messages'],

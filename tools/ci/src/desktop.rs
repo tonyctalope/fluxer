@@ -9,8 +9,10 @@ use crate::common::{
 };
 use crate::functions::{sha256_file, write_json_pretty};
 use crate::release::{
-    DESKTOP_RELEASE_DESCRIPTOR_SCHEMA_VERSION, DesktopPublishedRelease, DesktopReleaseAsset,
-    DesktopReleaseDescriptor, DesktopReleaseKind, desktop_module_manifest_release_asset_name,
+    DESKTOP_MODULES_RELEASE_DESCRIPTOR_SCHEMA_VERSION, DESKTOP_RELEASE_DESCRIPTOR_SCHEMA_VERSION,
+    DesktopPublishedRelease, DesktopReleaseAsset, DesktopReleaseDescriptor, DesktopReleaseKind,
+    desktop_linux_repo_coordinates, desktop_linux_repo_release_asset_name,
+    desktop_linux_repo_storage_key, desktop_module_manifest_release_asset_name,
     desktop_module_manifest_storage_key, desktop_module_package_release_asset_name,
     desktop_module_package_storage_key, desktop_release_asset_name, desktop_release_coordinates,
     desktop_release_descriptor_filename, desktop_release_kind, desktop_release_product,
@@ -124,7 +126,6 @@ enum DesktopStep {
     InstallRustWindowsTargets,
     InstallDependencies,
     UpdateVersion,
-    SetBuildChannel,
     BuildSharedAssets,
     PrepareSharedAssets,
     RestoreSharedAssets,
@@ -237,7 +238,6 @@ pub async fn run(args: BuildDesktopArgs) -> Result<()> {
             "--no-git-tag-version",
             "--allow-same-version",
         ])),
-        DesktopStep::SetBuildChannel => set_build_channel_step(),
         DesktopStep::BuildSharedAssets => build_shared_assets_step(),
         DesktopStep::PrepareSharedAssets => prepare_shared_assets_step(),
         DesktopStep::RestoreSharedAssets => restore_shared_assets_step(),
@@ -305,70 +305,6 @@ fn set_metadata_step(channel: &str) -> Result<()> {
         ("build_channel", build_channel),
         ("source_sha", source_sha.as_str()),
     ])
-}
-
-fn set_build_channel_step() -> Result<()> {
-    let channel = env::var("BUILD_CHANNEL").unwrap_or_else(|_| "stable".to_string());
-    write_build_channel_file(&resolve_desktop_dir()?, &channel)
-}
-
-fn resolve_desktop_dir() -> Result<PathBuf> {
-    let cwd = env::current_dir().context("Failed to resolve current directory")?;
-    if cwd.file_name().and_then(|value| value.to_str()) == Some("fluxer_desktop") {
-        return Ok(cwd);
-    }
-    if cwd.join("fluxer_desktop").is_dir() {
-        return Ok(cwd.join("fluxer_desktop"));
-    }
-    Err(anyhow!(
-        "Could not resolve fluxer_desktop directory from {}",
-        cwd.display()
-    ))
-}
-
-const BUILD_CHANNELS: &[&str] = &["stable", "canary", "development"];
-
-pub(crate) fn write_build_channel_file(root: &Path, channel: &str) -> Result<()> {
-    ensure!(
-        BUILD_CHANNELS.contains(&channel),
-        "Invalid BUILD_CHANNEL: {channel}. Must be one of: {}.",
-        BUILD_CHANNELS.join(", ")
-    );
-    let path = root.join("src/common/BuildChannel.ts");
-    let content = build_channel_content(channel);
-    if path
-        .exists()
-        .then(|| fs::read_to_string(&path))
-        .transpose()
-        .with_context(|| format!("Failed to read {}", path.display()))?
-        .as_deref()
-        == Some(content.as_str())
-    {
-        println!("Build channel already set to: {channel}");
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-    }
-    fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))?;
-    println!("Set build channel to: {channel}");
-    Ok(())
-}
-
-fn build_channel_content(channel: &str) -> String {
-    let union = BUILD_CHANNELS
-        .iter()
-        .map(|value| format!("'{value}'"))
-        .collect::<Vec<_>>()
-        .join(" | ");
-    format!(
-        "// SPDX-License-Identifier: AGPL-3.0-or-later\n\n\
-export type BuildChannel = {union};\n\n\
-export const BUILD_CHANNEL = '{channel}' as BuildChannel;\n\
-export const IS_CANARY = BUILD_CHANNEL === 'canary';\n\
-export const CHANNEL_DISPLAY_NAME = BUILD_CHANNEL;\n"
-    )
 }
 
 fn resolve_source_sha() -> Result<String> {
@@ -4690,9 +4626,17 @@ fn prepare_release_assets_step() -> Result<()> {
         }
     }
     add_desktop_module_release_assets(&mut release_builder, &payload_root)?;
-    let (mut descriptor_assets, mut descriptor_modules) = release_builder.finish();
-    descriptor_assets.sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
-    descriptor_modules.sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
+    add_desktop_linux_repo_release_assets(&mut release_builder, &channel, &version)?;
+    let mut staged = release_builder.finish();
+    staged
+        .assets
+        .sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
+    staged
+        .modules
+        .sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
+    staged
+        .linux_repos
+        .sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
     let descriptor = DesktopReleaseDescriptor {
         schema_version: DESKTOP_RELEASE_DESCRIPTOR_SCHEMA_VERSION,
         kind: DesktopReleaseKind::Full,
@@ -4700,8 +4644,9 @@ fn prepare_release_assets_step() -> Result<()> {
         version: version.clone(),
         release_tag: format!("fluxer-desktop-{channel}@{version}"),
         source_sha,
-        assets: descriptor_assets,
-        modules: descriptor_modules,
+        assets: staged.assets,
+        modules: staged.modules,
+        linux_repos: staged.linux_repos,
     };
     validate_desktop_release_descriptor(&descriptor, &channel, &version, &descriptor.source_sha)?;
     validate_desktop_release_module_files(&descriptor, release_assets)?;
@@ -4793,6 +4738,7 @@ struct DesktopReleaseAssetBuilder<'a> {
     release_assets: &'a Path,
     descriptor_assets: Vec<DesktopReleaseAsset>,
     descriptor_modules: Vec<DesktopReleaseAsset>,
+    descriptor_linux_repos: Vec<DesktopReleaseAsset>,
     storage_keys: BTreeSet<String>,
     release_asset_content: BTreeMap<String, (String, u64)>,
     release_asset_names: BTreeMap<String, String>,
@@ -4807,6 +4753,7 @@ impl<'a> DesktopReleaseAssetBuilder<'a> {
             release_assets,
             descriptor_assets: Vec::new(),
             descriptor_modules: Vec::new(),
+            descriptor_linux_repos: Vec::new(),
             storage_keys: BTreeSet::new(),
             release_asset_content: BTreeMap::new(),
             release_asset_names: BTreeMap::new(),
@@ -4850,6 +4797,16 @@ impl<'a> DesktopReleaseAssetBuilder<'a> {
             source,
         )?;
         self.descriptor_modules.push(asset);
+        Ok(())
+    }
+
+    fn add_linux_repo(&mut self, kind: &str, machine: &str, source: &Path) -> Result<()> {
+        let asset = self.copy(
+            desktop_linux_repo_storage_key(self.channel, kind, machine),
+            desktop_linux_repo_release_asset_name(self.channel, self.version, kind, machine)?,
+            source,
+        )?;
+        self.descriptor_linux_repos.push(asset);
         Ok(())
     }
 
@@ -4934,9 +4891,50 @@ impl<'a> DesktopReleaseAssetBuilder<'a> {
         })
     }
 
-    fn finish(self) -> (Vec<DesktopReleaseAsset>, Vec<DesktopReleaseAsset>) {
-        (self.descriptor_assets, self.descriptor_modules)
+    fn finish(self) -> DesktopReleaseAssets {
+        DesktopReleaseAssets {
+            assets: self.descriptor_assets,
+            modules: self.descriptor_modules,
+            linux_repos: self.descriptor_linux_repos,
+        }
     }
+}
+
+struct DesktopReleaseAssets {
+    assets: Vec<DesktopReleaseAsset>,
+    modules: Vec<DesktopReleaseAsset>,
+    linux_repos: Vec<DesktopReleaseAsset>,
+}
+
+const DESKTOP_LINUX_REPO_ASSET_DIR: &str = "linux_repos";
+
+fn add_desktop_linux_repo_release_assets(
+    release_builder: &mut DesktopReleaseAssetBuilder,
+    channel: &str,
+    version: &str,
+) -> Result<()> {
+    let dir = Path::new(DESKTOP_LINUX_REPO_ASSET_DIR);
+    ensure!(
+        dir.is_dir(),
+        "Desktop Linux repository assets are missing: {}",
+        dir.display()
+    );
+    let files = collect_files(dir)?;
+    for (kind, machine) in desktop_linux_repo_coordinates() {
+        let name = desktop_linux_repo_release_asset_name(channel, version, kind, machine)?;
+        let matches = files
+            .iter()
+            .filter(|path| path.file_name().and_then(OsStr::to_str) == Some(name.as_str()))
+            .collect::<Vec<_>>();
+        ensure!(
+            matches.len() == 1,
+            "Expected one {name} in {}, found {}",
+            dir.display(),
+            matches.len()
+        );
+        release_builder.add_linux_repo(kind, machine, matches[0])?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6768,21 +6766,24 @@ fn prepare_modules_release_assets_step() -> Result<()> {
     let mut release_builder =
         DesktopReleaseAssetBuilder::new(&channel, &version, product, release_assets);
     add_desktop_module_release_assets(&mut release_builder, &payload_root)?;
-    let (descriptor_assets, mut descriptor_modules) = release_builder.finish();
+    let mut staged = release_builder.finish();
     ensure!(
-        descriptor_assets.is_empty(),
+        staged.assets.is_empty() && staged.linux_repos.is_empty(),
         "A modules-only release staged shell assets"
     );
-    descriptor_modules.sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
+    staged
+        .modules
+        .sort_by(|left, right| left.storage_key.cmp(&right.storage_key));
     let descriptor = DesktopReleaseDescriptor {
-        schema_version: DESKTOP_RELEASE_DESCRIPTOR_SCHEMA_VERSION,
+        schema_version: DESKTOP_MODULES_RELEASE_DESCRIPTOR_SCHEMA_VERSION,
         kind: DesktopReleaseKind::Modules,
         channel: channel.clone(),
         version: version.clone(),
         release_tag: format!("fluxer-desktop-{channel}@{version}"),
         source_sha,
         assets: Vec::new(),
-        modules: descriptor_modules,
+        modules: staged.modules,
+        linux_repos: Vec::new(),
     };
     validate_desktop_release_descriptor(&descriptor, &channel, &version, &descriptor.source_sha)?;
     validate_desktop_release_module_files(&descriptor, release_assets)?;
@@ -8301,7 +8302,9 @@ mod tests {
             &release_assets,
         );
         add_desktop_module_release_assets(&mut builder, &payload_root.join("canary")).unwrap();
-        let (assets, modules) = builder.finish();
+        let DesktopReleaseAssets {
+            assets, modules, ..
+        } = builder.finish();
         assert!(assets.is_empty());
         let mut expected = desktop_release_coordinates()
             .into_iter()
@@ -8356,6 +8359,7 @@ mod tests {
             source_sha: "0".repeat(40),
             assets,
             modules,
+            linux_repos: Vec::new(),
         };
         validate_desktop_release_module_files(&descriptor, &release_assets).unwrap();
     }

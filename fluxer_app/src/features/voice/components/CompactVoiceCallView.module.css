@@ -90,7 +90,7 @@
 	overflow: hidden;
 	position: relative;
 	z-index: 1;
-	background-color: #000;
+	background-color: var(--voice-call-canvas);
 }
 
 .contentAreaAudioOnly {
@@ -103,7 +103,7 @@
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	background: #000;
+	background: var(--voice-call-canvas);
 	padding: var(--compact-call-audio-avatar-padding-top)
 		max(var(--compact-call-edge-padding), env(safe-area-inset-right, 0px))
 		var(--compact-call-audio-avatar-padding-bottom)
@@ -205,7 +205,7 @@
 
 .fullscreenButtonWrap {
 	position: absolute;
-	right: max(0.75rem, env(safe-area-inset-right, 0px));
+	inset-inline-end: max(0.75rem, var(--safe-area-inset-inline-end));
 	bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
 	margin-bottom: var(--voice-call-corner-lift, 0px);
 	z-index: 13;
@@ -217,7 +217,7 @@
 
 .heightToggleButtonWrap {
 	position: absolute;
-	left: max(0.75rem, env(safe-area-inset-left, 0px));
+	inset-inline-start: max(0.75rem, var(--safe-area-inset-inline-start));
 	bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
 	margin-bottom: var(--voice-call-corner-lift, 0px);
 	z-index: 13;
@@ -332,10 +332,25 @@
 	display: none;
 }
 
-.container[data-voice-call-popped-out='true'] .resizeHandle {
+.container[data-voice-call-popped-out='true'] .resizeHandle,
+.container[data-voice-call-popped-out='true'] .heightToggleButtonWrap {
 	z-index: 31;
 }
 
 .containerResizing {
 	user-select: none;
+}
+
+.stageControlBarSection {
+	position: relative;
+	inset: auto;
+	flex: none;
+	align-items: center;
+	min-height: calc(5rem + env(safe-area-inset-bottom, 0px));
+	padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
+	box-sizing: border-box;
+}
+
+.container:has([data-stage-waiting]) .stageControlBarSection {
+	background-color: color-mix(in srgb, var(--brand-primary) 7%, var(--stage-canvas));
 }

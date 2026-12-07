@@ -17,8 +17,8 @@ import {
 	subscribeTooltipScrollHide,
 } from '@app/features/ui/tooltip/TooltipScrollCoordinator';
 import {
-	createTooltipSnapshot,
 	getTooltipStateValue,
+	initialTooltipSnapshot,
 	selectTooltipModel,
 	type TooltipEnvironment,
 	type TooltipMachineEvent,
@@ -46,6 +46,8 @@ const logger = new Logger('Tooltip');
 export type TooltipPosition = 'top' | 'left' | 'right' | 'bottom';
 type TooltipType = 'normal' | 'error';
 
+const HOVER_VERIFY_INTERVAL_MS = 100;
+
 const TOOLTIP_AUTO_UPDATE_OPTIONS = {
 	ancestorScroll: false,
 	ancestorResize: true,
@@ -66,6 +68,12 @@ export const getFullscreenOverflowBoundary = (target: HTMLElement): HTMLElement 
 	if (!(fullscreenElement instanceof ownerWindow.HTMLElement)) return null;
 	return fullscreenElement.contains(target) ? fullscreenElement : null;
 };
+
+function getTitlebarInset(target: HTMLElement): number {
+	const titlebar = target.ownerDocument.querySelector('[data-native-titlebar]');
+	if (!titlebar || titlebar.contains(target)) return 0;
+	return Math.max(0, titlebar.getBoundingClientRect().bottom);
+}
 
 const tooltipPortalRoots = new WeakMap<Document, HTMLElement>();
 
@@ -282,7 +290,7 @@ export const Tooltip = observer(
 				mobileLayout.enabled,
 			],
 		);
-		const [tooltipSnapshot, setTooltipSnapshot] = useState(() => createTooltipSnapshot(tooltipEnvironment));
+		const [tooltipSnapshot, setTooltipSnapshot] = useState(() => initialTooltipSnapshot(tooltipEnvironment));
 		const tooltipModel = selectTooltipModel(tooltipSnapshot);
 		const tooltipStateValue = getTooltipStateValue(tooltipSnapshot);
 		const shouldRenderTooltip = tooltipModel.shouldRender;
@@ -413,10 +421,11 @@ export const Tooltip = observer(
 				} as CSSStyleDeclaration);
 				const overflowBoundary = getFullscreenOverflowBoundary(target);
 				const boundaryOptions = overflowBoundary ? {boundary: overflowBoundary} : undefined;
+				const titlebarInset = overflowBoundary ? 0 : getTitlebarInset(target);
 				const middleware = [
 					offset(padding + nudge),
-					flip(boundaryOptions),
-					shift({padding: 8, ...boundaryOptions}),
+					flip({...boundaryOptions, padding: {top: titlebarInset}}),
+					shift({...boundaryOptions, padding: {top: titlebarInset + 8, right: 8, bottom: 8, left: 8}}),
 					...(arrowRef.current ? [arrow({element: arrowRef.current})] : []),
 				];
 				const {x, y, placement, middlewareData} = await computePosition(target, tooltip, {
@@ -543,7 +552,11 @@ export const Tooltip = observer(
 				longPressTimeoutRef.current = null;
 			}
 		}, []);
+		const mountEnvironmentRef = useRef<TooltipEnvironment | null>(tooltipEnvironment);
 		useEffect(() => {
+			const mountEnvironment = mountEnvironmentRef.current;
+			mountEnvironmentRef.current = null;
+			if (mountEnvironment === tooltipEnvironment) return;
 			sendTooltipEvent({type: 'tooltip.environmentChanged', environment: tooltipEnvironment});
 		}, [sendTooltipEvent, tooltipEnvironment]);
 		useEffect(() => {
@@ -679,21 +692,13 @@ export const Tooltip = observer(
 		useEffect(() => {
 			if (!tooltipModel.hovered || tooltipModel.dismissed || mobileLayout.enabled) return;
 			const ownerWindow = getTooltipOwnerWindow();
-			let frameId: number | null = null;
-			const verifyTargetHover = () => {
-				const target = targetRef.current;
-				if (!target?.matches(':hover')) {
+			const intervalId = ownerWindow.setInterval(() => {
+				if (!targetRef.current?.matches(':hover')) {
 					endVisibilityDriver('hover');
-					frameId = null;
-					return;
 				}
-				frameId = ownerWindow.requestAnimationFrame(verifyTargetHover);
-			};
-			frameId = ownerWindow.requestAnimationFrame(verifyTargetHover);
+			}, HOVER_VERIFY_INTERVAL_MS);
 			return () => {
-				if (frameId != null) {
-					ownerWindow.cancelAnimationFrame(frameId);
-				}
+				ownerWindow.clearInterval(intervalId);
 			};
 		}, [
 			endVisibilityDriver,
@@ -822,6 +827,7 @@ export const Tooltip = observer(
 									top: appZoomLayoutPx(tooltipState.y),
 									zIndex: 'var(--z-index-tooltip)',
 									visibility: tooltipState.isReady ? 'visible' : 'hidden',
+									pointerEvents: 'none',
 								}}
 								data-flx="ui.tooltip.tooltip.tooltip"
 								{...tooltipMotion}

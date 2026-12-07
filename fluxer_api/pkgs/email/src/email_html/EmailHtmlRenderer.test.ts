@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type {EmailConfig, EmailMessage, IEmailProvider} from '@pkgs/email/src/EmailProviderTypes';
-import {EmailService} from '@pkgs/email/src/EmailService';
+import {EmailService, renderEmailTemplateText, reportResolvedSlots} from '@pkgs/email/src/EmailService';
 import {EMAIL_HTML_LAYOUTS} from '@pkgs/email/src/email_html/EmailHtmlLayouts.generated';
 import {
 	escapeHtml,
@@ -46,6 +46,7 @@ const MANAGE_URL = 'https://example.com/donate/manage#token=abc';
 const REPORT_ID = '1290874512349872128';
 const REPORT_REFERENCE = {
 	target: 'user',
+	concern: 'other',
 	reportedAt: new Date('2026-10-24T18:12:00Z'),
 	username: 'example',
 	communityName: '',
@@ -685,7 +686,7 @@ function captureService(): {service: EmailService; sent: Array<EmailMessage>} {
 	const provider: IEmailProvider = {
 		sendEmail: async (message) => {
 			sent.push(message);
-			return true;
+			return {ok: true, replyCode: '250', relay: 'primary'};
 		},
 	};
 	return {service: new EmailService(CONFIG, provider), sent};
@@ -759,6 +760,85 @@ describe('email HTML renderer', () => {
 				expect(match[1]).not.toContain('/*');
 			}
 		}
+	});
+});
+
+describe('email text renderer', () => {
+	const render = (format: 'plain' | 'markdown') =>
+		renderEmailTemplateText(
+			'report_resolved',
+			'en-US',
+			{
+				target: 'community',
+				concern: 'other',
+				reportedAt: new Date('2026-11-01T00:00:00Z'),
+				username: '',
+				communityName: '[Join](https://example.com/x) <b> \\[Open\\](https://example.com/y)',
+				channelName: '',
+				outcome: 'no_violation',
+				appeals_email: null,
+			},
+			'Fluxer',
+			(template) => reportResolvedSlots(template, '123', ''),
+			{format},
+		);
+
+	it('escapes brackets from names in markdown text', () => {
+		const text = render('markdown');
+		expect(text).toContain('\\[Join\\](https://example.com/x) \\<b\\> \\\\\\[Open\\\\\\](https://example.com/y)');
+		expect(text).not.toMatch(/(?<!\\)(?:\\\\)*[[\]]/);
+	});
+
+	it('keeps names literal in plain text', () => {
+		expect(render('plain')).toContain('[Join](https://example.com/x) <b> \\[Open\\](https://example.com/y)');
+	});
+
+	it('tells self-harm reporters about support resources when nothing broke the rules', () => {
+		const text = (concern: 'self_harm' | 'other') =>
+			renderEmailTemplateText(
+				'report_resolved',
+				'en-US',
+				{
+					target: 'message',
+					concern,
+					reportedAt: new Date('2026-11-01T00:00:00Z'),
+					username: '',
+					communityName: '',
+					channelName: '',
+					outcome: 'no_violation',
+					appeals_email: null,
+				},
+				'Fluxer',
+				(template) => reportResolvedSlots(template, '123', ''),
+				{format: 'plain'},
+			);
+		expect(text('self_harm')).toContain('Thanks for looking out for them.');
+		expect(text('self_harm')).toContain('contact your local emergency number');
+		expect(text('other')).not.toContain('Thanks for looking out for them.');
+		expect(text('other')).toContain('Please keep reporting anything that worries you');
+	});
+
+	it('wraps email addresses in angle brackets in markdown text so the client links them', () => {
+		const withAppeals = (format: 'plain' | 'markdown') =>
+			renderEmailTemplateText(
+				'report_resolved',
+				'en-US',
+				{
+					target: 'other',
+					concern: 'other',
+					reportedAt: new Date('2026-11-01T00:00:00Z'),
+					username: '',
+					communityName: '',
+					channelName: '',
+					outcome: 'no_violation',
+					appeals_email: 'appeals@example.com',
+				},
+				'Fluxer',
+				(template) => reportResolvedSlots(template, '123', ''),
+				{format},
+			);
+		expect(withAppeals('markdown')).toContain('email <appeals@example.com> within 60 days');
+		expect(withAppeals('plain')).toContain('email appeals@example.com within 60 days');
 	});
 });
 

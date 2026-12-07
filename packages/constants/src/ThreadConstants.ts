@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {ChannelTypes} from '@fluxer/constants/src/ChannelConstants';
+import {ChannelTypes, GUILD_TEXT_BASED_CHANNEL_TYPES} from '@fluxer/constants/src/ChannelConstants';
 import type {ValueOf} from '@fluxer/constants/src/ValueOf';
 
 export const THREAD_CHANNEL_TYPES = new Set<number>([
@@ -21,6 +21,7 @@ export const THREAD_PARENT_CHANNEL_TYPES = new Set<number>([
 	...TEXT_THREAD_PARENT_CHANNEL_TYPES,
 	...THREAD_ONLY_CHANNEL_TYPES,
 ]);
+export const WEBHOOK_CHANNEL_TYPES = new Set<number>([...GUILD_TEXT_BASED_CHANNEL_TYPES, ...THREAD_ONLY_CHANNEL_TYPES]);
 export const THREAD_FEATURE_CHANNEL_TYPES = new Set<number>([...THREAD_CHANNEL_TYPES, ...THREAD_ONLY_CHANNEL_TYPES]);
 
 export function publicThreadTypeFor(parentType: number): number {
@@ -68,7 +69,7 @@ export const ThreadMemberFlags = {
 	NO_MESSAGES: 1 << 3,
 } as const;
 
-export const THREAD_MEMBER_NOTIFICATION_FLAG_MASK =
+const THREAD_MEMBER_NOTIFICATION_FLAG_MASK =
 	ThreadMemberFlags.ALL_MESSAGES | ThreadMemberFlags.ONLY_MENTIONS | ThreadMemberFlags.NO_MESSAGES;
 
 export function isValidThreadMemberSettingsFlags(flags: number): boolean {

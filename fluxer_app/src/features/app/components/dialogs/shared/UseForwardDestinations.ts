@@ -40,6 +40,7 @@ import Slowmode from '@app/features/slowmode/state/Slowmode';
 import {useNow} from '@app/features/ui/state/Tick';
 import type {User} from '@app/features/user/models/User';
 import Users from '@app/features/user/state/Users';
+import {getFormattingLocale} from '@app/features/user/utils/LocaleUtils';
 import * as NicknameUtils from '@app/features/user/utils/NicknameUtils';
 import {FLUXERBOT_ID} from '@fluxer/constants/src/AppConstants';
 import {ChannelTypes, Permissions} from '@fluxer/constants/src/ChannelConstants';
@@ -67,9 +68,9 @@ const ATTACH_FILES_PERMISSION_REQUIRED_DESCRIPTOR = msg({
 		'Forward dialog error shown when the forwarded message has attachments and the user lacks Attach Files in the target channel.',
 });
 const AGE_RESTRICTED_DESTINATION_DESCRIPTOR = msg({
-	message: 'This message can only be forwarded to age-restricted channels',
+	message: 'This message can only be forwarded to mature channels',
 	comment:
-		'Forward dialog error shown when the forwarded message contains age-restricted media and the target channel is not age-restricted.',
+		'Forward dialog error shown when the forwarded message contains media that is only allowed in mature channels and the target channel is not a mature channel.',
 });
 const SLOWMODE_WAIT_DESCRIPTOR = msg({
 	message: 'Slowmode · wait {remaining}',
@@ -155,6 +156,7 @@ function resolveForwardChannelRow(channelId: string): ForwardRowIdentity | null 
 		case ChannelTypes.DM_PERSONAL_NOTES:
 			return {id: channel.id, type: 'group_dm'};
 		case ChannelTypes.GUILD_VOICE:
+		case ChannelTypes.GUILD_STAGE_VOICE:
 			return {id: channel.id, type: 'voice_channel'};
 		case ChannelTypes.GUILD_TEXT:
 		case ChannelTypes.GUILD_ANNOUNCEMENT:
@@ -301,7 +303,7 @@ function resolveGuildChannelDisableReason(
 		return i18n._(EMBED_LINKS_PERMISSION_REQUIRED_DESCRIPTOR, {embedLinksPermissionLabel});
 	}
 	if (slowmodeRemainingMs <= 0) return null;
-	return i18n._(SLOWMODE_WAIT_DESCRIPTOR, {remaining: formatSlowmodeTime(slowmodeRemainingMs, i18n.locale)});
+	return i18n._(SLOWMODE_WAIT_DESCRIPTOR, {remaining: formatSlowmodeTime(slowmodeRemainingMs, getFormattingLocale())});
 }
 
 function resolveForwardDestinationOption(

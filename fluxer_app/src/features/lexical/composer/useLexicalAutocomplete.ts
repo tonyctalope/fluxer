@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import Accessibility from '@app/features/accessibility/state/Accessibility';
-import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import Authentication from '@app/features/auth/state/Authentication';
 import {
 	type AutocompleteOption,
@@ -43,7 +42,7 @@ import type {SlashOptionalContext, SlashSlotAutocompleteContext} from '@app/feat
 import {
 	areSpecialMentionsAllowed,
 	createSpecialMentionPayload,
-	hasOpenCodeFence,
+	hasOpenCodeBefore,
 } from '@app/features/lexical/composer/specialMentions';
 import {
 	type GifAutocompleteSearchState,
@@ -97,7 +96,6 @@ import type {User} from '@app/features/user/models/User';
 import Users from '@app/features/user/state/Users';
 import {formatUserTagForStreamerMode} from '@app/features/user/utils/NicknameUtils';
 import {Permissions} from '@fluxer/constants/src/ChannelConstants';
-import {filterDisplayRoles} from '@fluxer/constants/src/RoleDisplayUtils';
 import type {UserId} from '@fluxer/schema/src/branded/WireIds';
 import type {I18n} from '@lingui/core';
 import {matchSorter} from 'match-sorter';
@@ -276,7 +274,7 @@ export function useLexicalAutocomplete({
 		? `${autocompleteTrigger.type}:${autocompleteTrigger.match.index == null ? -1 : autocompleteTrigger.match.index}:${autocompleteTrigger.match[0]}:${autocompleteTrigger.matchedText}`
 		: '';
 	const autocompleteQuery = useMemo(() => getAutocompleteQuery(autocompleteTrigger), [autocompleteTrigger]);
-	const hasOpenCodeBlock = useMemo(() => hasOpenCodeFence(textUpToCursor), [textUpToCursor]);
+	const hasOpenCode = useMemo(() => hasOpenCodeBefore(textUpToCursor, textUpToCursor.length), [textUpToCursor]);
 
 	const memberSearchRank = useMemo(() => buildMemberSearchRank(memberSearchResults), [memberSearchResults]);
 	const slotMemberSearchRank = useMemo(() => buildMemberSearchRank(slotMemberSearchResults), [slotMemberSearchResults]);
@@ -353,7 +351,7 @@ export function useLexicalAutocomplete({
 	const baseAutocompleteMenu = useMemo<AutocompleteMenuState>(() => {
 		let type: AutocompleteType = 'mention';
 		let options: Array<AutocompleteOption> = [];
-		if (autocompleteTrigger == null || hasOpenCodeBlock) {
+		if (autocompleteTrigger == null || hasOpenCode) {
 			return {type, options, query: autocompleteQuery};
 		}
 		const matchedText = autocompleteTrigger.matchedText;
@@ -396,10 +394,9 @@ export function useLexicalAutocomplete({
 						recentSpeakers.length > 0
 							? recentSpeakers
 							: filterGuildMembers(memberSearchResults, parsedQuery, true, canViewChannel, memberSearchRank);
-					const mentionableRoles = filterDisplayRoles(
-						Guilds.getGuildRoles(channel.guildId),
-						RuntimeConfig.hiddenRoleIds,
-					).filter((role) => canMentionEveryone || role.mentionable);
+					const mentionableRoles = Guilds.getGuildRoles(channel.guildId).filter(
+						(role) => canMentionEveryone || role.mentionable,
+					);
 					const matchedRoles =
 						queryForMatching.length > 0
 							? matchSorter(mentionableRoles, queryForMatching, {
@@ -549,7 +546,7 @@ export function useLexicalAutocomplete({
 		commands,
 		expressionDataVersion,
 		gifState,
-		hasOpenCodeBlock,
+		hasOpenCode,
 		i18n,
 		memberSearchRank,
 		memberSearchResults,

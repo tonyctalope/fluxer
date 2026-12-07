@@ -4,12 +4,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/distribution/reference"
 	"github.com/docker/cli/cli/command"
+	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/client"
 )
 
@@ -59,7 +61,7 @@ func (p *Project) pullMissing(ctx context.Context, onEvent func(Event)) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			emit(Event{ID: id, Kind: "image", Text: err.Error(), Status: EventError})
+			emit(Event{ID: id, Kind: "image", Text: plain(err.Error()), Status: EventError})
 			errs = append(errs, fmt.Errorf("%s: %w", ref, err))
 			failed = append(failed, ref)
 			if registryDown(err) {
@@ -101,7 +103,7 @@ func pullOne(ctx context.Context, c *conn, ref, id string, emit func(Event)) err
 	api := c.cli.Client()
 	resp, err := api.ImagePull(ctx, ref, client.ImagePullOptions{RegistryAuth: auth})
 	if err != nil {
-		return err
+		return daemonText(err)
 	}
 	defer resp.Close()
 	for msg, err := range resp.JSONMessages(ctx) {
@@ -109,12 +111,12 @@ func pullOne(ctx context.Context, c *conn, ref, id string, emit func(Event)) err
 			return err
 		}
 		if msg.Error != nil {
-			return msg.Error
+			return &jsonstream.Error{Code: msg.Error.Code, Message: plain(msg.Error.Message)}
 		}
 		if msg.ID == "" || strings.HasPrefix(msg.Status, "Pulling from") {
 			continue
 		}
-		ev := Event{ID: msg.ID, Parent: id, Kind: "layer", Text: msg.Status, Status: EventWorking}
+		ev := Event{ID: plain(msg.ID), Parent: id, Kind: "layer", Text: plain(msg.Status), Status: EventWorking}
 		if msg.Progress != nil {
 			ev.Current, ev.Total = msg.Progress.Current, msg.Progress.Total
 		}
@@ -125,4 +127,32 @@ func pullOne(ctx context.Context, c *conn, ref, id string, emit func(Event)) err
 		emit(ev)
 	}
 	return nil
+}
+
+const daemonPrefix = "Error response from daemon: "
+
+type daemonError struct {
+	msg string
+	err error
+}
+
+func (d *daemonError) Error() string { return d.msg }
+
+func (d *daemonError) Unwrap() error { return d.err }
+
+func daemonText(err error) error {
+	if err == nil {
+		return nil
+	}
+	body, ok := strings.CutPrefix(err.Error(), daemonPrefix)
+	if !ok {
+		return err
+	}
+	var resp struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &resp) != nil || strings.TrimSpace(resp.Message) == "" {
+		return err
+	}
+	return &daemonError{msg: daemonPrefix + plain(strings.TrimSpace(resp.Message)), err: err}
 }

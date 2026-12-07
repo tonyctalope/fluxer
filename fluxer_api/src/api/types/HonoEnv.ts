@@ -4,6 +4,7 @@ import type {ApiContext} from '@app/api/ApiContext';
 import type {AdminService} from '@app/api/admin/AdminService';
 import type {AdminApiKeyService} from '@app/api/admin/services/AdminApiKeyService';
 import type {AdminArchiveService} from '@app/api/admin/services/AdminArchiveService';
+import type {AttachmentMediaTokenPayload} from '@app/api/attachment/AttachmentMediaToken';
 import type {AuthRequestService} from '@app/api/auth/AuthRequestService';
 import type {DesktopHandoffService} from '@app/api/auth/services/DesktopHandoffService';
 import type {SsoService} from '@app/api/auth/services/SsoService';
@@ -17,6 +18,7 @@ import type {StreamService} from '@app/api/channel/services/StreamService';
 import type {ThreadService} from '@app/api/channel/services/thread/ThreadService';
 import type {ConnectionRequestService} from '@app/api/connection/ConnectionRequestService';
 import type {ConnectionService} from '@app/api/connection/ConnectionService';
+import type {OAuthConnectionService} from '@app/api/connection/OAuthConnectionService';
 import type {DonationService} from '@app/api/donation/DonationService';
 import type {NetworkBlock} from '@app/api/enforcement/NetworkBlockError';
 import type {FavoriteMemeRequestService} from '@app/api/favorite_meme/FavoriteMemeRequestService';
@@ -56,6 +58,7 @@ import type {ReadStateService} from '@app/api/read_state/ReadStateService';
 import type {ReportRequestService} from '@app/api/report/ReportRequestService';
 import type {RpcService} from '@app/api/rpc/RpcService';
 import type {SearchService} from '@app/api/search/SearchService';
+import type {StageService} from '@app/api/stage/StageService';
 import type {StoreEntitlementService} from '@app/api/store_billing/StoreEntitlementService';
 import type {StripeService} from '@app/api/stripe/StripeService';
 import type {ThemeService} from '@app/api/theme/ThemeService';
@@ -84,7 +87,7 @@ import type {IRateLimitService} from '@pkgs/rate_limit/src/IRateLimitService';
 import type {IWorkerService} from '@pkgs/worker/src/contracts/IWorkerService';
 import type {Hono} from 'hono';
 
-export type AuthTokenType = 'session' | 'bearer' | 'bot' | 'admin_api_key' | 'operator';
+export type AuthTokenType = 'session' | 'bearer' | 'bot' | 'admin_api_key' | 'operator' | 'attachment_media';
 
 export interface HonoEnv {
 	Variables: {
@@ -93,6 +96,7 @@ export interface HonoEnv {
 		requestId?: string;
 		clientIpResolution?: ClientIpResolution;
 		blockedNetworkSignIn?: NetworkBlock;
+		pendingNetworkBlock?: NetworkBlock;
 		adminService: AdminService;
 		adminArchiveService: AdminArchiveService;
 		adminApiKeyService: AdminApiKeyService;
@@ -101,6 +105,7 @@ export interface HonoEnv {
 		adminUserId: UserID;
 		adminUserAcls: Set<string>;
 		authTokenType?: AuthTokenType;
+		attachmentMediaToken?: AttachmentMediaTokenPayload;
 		clientFeatures: ReadonlySet<string>;
 		authToken?: string;
 		oauthBearerAllowed?: boolean;
@@ -119,6 +124,7 @@ export interface HonoEnv {
 		channelRepository: ChannelRepository;
 		connectionService: ConnectionService;
 		connectionRequestService: ConnectionRequestService;
+		oauthConnectionService: OAuthConnectionService;
 		blueskyOAuthService: IBlueskyOAuthService | null;
 		donationService: DonationService;
 		operatorPassCheckoutService: OperatorPassCheckoutService;
@@ -152,6 +158,7 @@ export interface HonoEnv {
 		requestCache: RequestCache;
 		rpcService: RpcService;
 		searchService: SearchService;
+		stageService: StageService;
 		snowflakeService: ISnowflakeService;
 		storageService: IStorageService;
 		gifService: NatsGifProvider;

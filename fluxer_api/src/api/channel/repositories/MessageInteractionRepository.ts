@@ -2,6 +2,13 @@
 
 import type {ChannelID, EmojiID, MessageID, UserID} from '@app/api/BrandedTypes';
 import {createEmojiID} from '@app/api/BrandedTypes';
+import {
+	countEmojiReactions,
+	deleteReactionCounted,
+	markReactionsForRecount,
+	recountReactions,
+	writeReactionCounted,
+} from '@app/api/channel/repositories/MessageReactionCountStore';
 import type {MessageRepository} from '@app/api/channel/repositories/MessageRepository';
 import {deleteOneOrMany, fetchMany, fetchOne, upsertOne} from '@app/api/database/CassandraQueryExecution';
 import {Db} from '@app/api/database/CassandraTypes';
@@ -9,6 +16,7 @@ import type {ChannelPinRow, MessageReactionRow} from '@app/api/database/types/Me
 import type {Message} from '@app/api/models/Message';
 import {MessageReaction} from '@app/api/models/MessageReaction';
 import {ChannelPins, MessageReactions, Messages} from '@app/api/Tables';
+import {snowflakeToDate} from '@fluxer/snowflake/src/Snowflake';
 import * as BucketUtils from '@fluxer/snowflake/src/SnowflakeBuckets';
 
 const createFetchChannelPinsQuery = (limit: number) =>
@@ -73,6 +81,16 @@ const FETCH_NEXT_EMOJI_NAME_QUERY = MessageReactions.selectCql({
 	],
 	limit: 1,
 });
+const FETCH_NEXT_EMOJI_ID_QUERY = MessageReactions.selectCql({
+	columns: ['emoji_id'],
+	where: [
+		MessageReactions.where.eq('channel_id'),
+		MessageReactions.where.eq('bucket'),
+		MessageReactions.where.eq('message_id'),
+		MessageReactions.where.gt('emoji_id', 'after_emoji_id'),
+	],
+	limit: 1,
+});
 const DELETE_REACTIONS_BY_EMOJI_ID_QUERY = MessageReactions.deleteCql({
 	where: [
 		MessageReactions.where.eq('channel_id'),
@@ -91,7 +109,7 @@ const DELETE_REACTIONS_BY_EMOJI_QUERY = MessageReactions.deleteCql({
 	],
 });
 const CHECK_USER_REACTION_EXISTS_QUERY = MessageReactions.selectCql({
-	columns: ['channel_id', 'bucket', 'message_id', 'user_id', 'emoji_id', 'emoji_name'],
+	columns: ['channel_id', 'bucket', 'message_id', 'user_id', 'emoji_id', 'emoji_name', 'created_at'],
 	where: [
 		MessageReactions.where.eq('channel_id'),
 		MessageReactions.where.eq('bucket'),
@@ -117,21 +135,29 @@ export class MessageInteractionRepository {
 		channelId: ChannelID,
 		beforePinnedTimestamp: Date,
 		limit: number = 50,
-	): Promise<Array<Message>> {
+		minMessageTimestamp: number | null = null,
+	): Promise<{messages: Array<Message>; scannedCount: number; oldestPinnedTimestamp: Date | null}> {
 		const pins = await fetchMany<ChannelPinRow>(
 			createFetchChannelPinsQuery(limit).bind({
 				channel_id: channelId,
 				before_pinned_timestamp: beforePinnedTimestamp,
 			}),
 		);
+		let oldestPinnedTimestamp: Date | null = null;
 		const messages: Array<Message> = [];
 		for (const pin of pins) {
+			if (!oldestPinnedTimestamp || pin.pinned_timestamp.getTime() < oldestPinnedTimestamp.getTime()) {
+				oldestPinnedTimestamp = pin.pinned_timestamp;
+			}
+			if (minMessageTimestamp !== null && snowflakeToDate(pin.message_id).getTime() < minMessageTimestamp) {
+				continue;
+			}
 			const message = await this.messageRepository.getMessage(channelId, pin.message_id);
 			if (message) {
 				messages.push(message);
 			}
 		}
-		return messages;
+		return {messages, scannedCount: pins.length, oldestPinnedTimestamp};
 	}
 
 	async addChannelPin(channelId: ChannelID, messageId: MessageID, pinnedTimestamp: Date): Promise<void> {
@@ -216,21 +242,27 @@ export class MessageInteractionRepository {
 		emojiName: string,
 		emojiId?: EmojiID,
 		emojiAnimated: boolean = false,
-	): Promise<MessageReaction> {
+	): Promise<void> {
 		const bucket = BucketUtils.makeBucket(messageId);
-		const reactionData: MessageReactionRow = {
-			channel_id: channelId,
-			bucket,
-			message_id: messageId,
-			user_id: userId,
-			emoji_id: emojiId ?? UNICODE_EMOJI_ID,
-			emoji_name: emojiName,
-			emoji_animated: emojiAnimated,
-			created_at: new Date(),
-		};
-		await upsertOne(MessageReactions.upsertAll(reactionData));
+		const resolvedEmojiId = emojiId ?? UNICODE_EMOJI_ID;
+		await writeReactionCounted(
+			{channel_id: channelId, bucket, message_id: messageId},
+			{emojiId: resolvedEmojiId, emojiName, userId, animated: emojiAnimated},
+			(createdAt) =>
+				upsertOne(
+					MessageReactions.upsertAll({
+						channel_id: channelId,
+						bucket,
+						message_id: messageId,
+						user_id: userId,
+						emoji_id: resolvedEmojiId,
+						emoji_name: emojiName,
+						emoji_animated: emojiAnimated,
+						created_at: createdAt,
+					}),
+				),
+		);
 		await this.setHasReaction(channelId, messageId, true);
-		return new MessageReaction(reactionData);
 	}
 
 	async removeReaction(
@@ -238,23 +270,33 @@ export class MessageInteractionRepository {
 		messageId: MessageID,
 		userId: UserID,
 		emoji: ReactionEmojiKey,
-	): Promise<void> {
+	): Promise<boolean> {
 		const bucket = BucketUtils.makeBucket(messageId);
+		const emojiId = emoji.id ?? UNICODE_EMOJI_ID;
 		const names = await this.listStoredEmojiNames(channelId, bucket, messageId, emoji);
+		let removed = false;
 		for (const emojiName of names) {
-			await deleteOneOrMany(
-				MessageReactions.deleteByPk({
-					channel_id: channelId,
-					bucket,
-					message_id: messageId,
-					user_id: userId,
-					emoji_id: emoji.id ?? UNICODE_EMOJI_ID,
-					emoji_name: emojiName,
-				}),
+			const key = {
+				channel_id: channelId,
+				bucket,
+				message_id: messageId,
+				user_id: userId,
+				emoji_id: emojiId,
+				emoji_name: emojiName,
+			};
+			const reaction = await fetchOne<MessageReactionRow>(CHECK_USER_REACTION_EXISTS_QUERY, key);
+			if (!reaction) continue;
+			await deleteReactionCounted(
+				{channel_id: channelId, bucket, message_id: messageId},
+				{emojiId, emojiName, userId, createdAt: reaction.created_at},
+				() => deleteOneOrMany(MessageReactions.deleteByPk(key)),
 			);
+			removed = true;
 		}
+		if (!removed) return false;
 		const hasReactions = await this.messageHasAnyReactions(channelId, messageId);
 		await this.setHasReaction(channelId, messageId, hasReactions);
+		return true;
 	}
 
 	async removeAllReactions(channelId: ChannelID, messageId: MessageID): Promise<void> {
@@ -271,6 +313,7 @@ export class MessageInteractionRepository {
 			bucket,
 			message_id: messageId,
 		});
+		await recountReactions({channel_id: channelId, bucket, message_id: messageId});
 		const hasReactions = await this.messageHasAnyReactions(channelId, messageId);
 		await this.setHasReaction(channelId, messageId, hasReactions);
 	}
@@ -293,19 +336,62 @@ export class MessageInteractionRepository {
 				emoji_name: emoji.name,
 			});
 		}
+		await recountReactions({channel_id: channelId, bucket, message_id: messageId});
 		const hasReactions = await this.messageHasAnyReactions(channelId, messageId);
 		await this.setHasReaction(channelId, messageId, hasReactions);
 	}
 
-	async countUniqueReactions(channelId: ChannelID, messageId: MessageID): Promise<number> {
-		const reactions = await this.listMessageReactions(channelId, messageId);
-		const uniqueEmojis = new Set<string>();
-		for (const reaction of reactions) {
-			uniqueEmojis.add(
-				reaction.emojiId === UNICODE_EMOJI_ID ? `unicode:${reaction.emojiName}` : `custom:${reaction.emojiId}`,
-			);
+	markReactionsForRecount(channelId: ChannelID, messageId: MessageID): Promise<Date | null> {
+		return markReactionsForRecount({
+			channel_id: channelId,
+			bucket: BucketUtils.makeBucket(messageId),
+			message_id: messageId,
+		});
+	}
+
+	async countReactionUsers(
+		channelId: ChannelID,
+		messageId: MessageID,
+		emoji: ReactionEmojiKey,
+	): Promise<number | null> {
+		const bucket = BucketUtils.makeBucket(messageId);
+		const names = await this.listStoredEmojiNames(channelId, bucket, messageId, emoji);
+		return countEmojiReactions(
+			{channel_id: channelId, bucket, message_id: messageId},
+			emoji.id ?? UNICODE_EMOJI_ID,
+			names,
+		);
+	}
+
+	async countUniqueReactions(channelId: ChannelID, messageId: MessageID, limit: number): Promise<number> {
+		const key = {channel_id: channelId, bucket: BucketUtils.makeBucket(messageId), message_id: messageId};
+		let count = 0;
+		let unicode = await fetchOne<Pick<MessageReactionRow, 'emoji_name'>>(FETCH_FIRST_EMOJI_NAME_QUERY, {
+			...key,
+			emoji_id: UNICODE_EMOJI_ID,
+		});
+		while (unicode) {
+			count += 1;
+			if (count >= limit) return count;
+			unicode = await fetchOne<Pick<MessageReactionRow, 'emoji_name'>>(FETCH_NEXT_EMOJI_NAME_QUERY, {
+				...key,
+				emoji_id: UNICODE_EMOJI_ID,
+				after_emoji_name: unicode.emoji_name,
+			});
 		}
-		return uniqueEmojis.size;
+		let custom = await fetchOne<Pick<MessageReactionRow, 'emoji_id'>>(FETCH_NEXT_EMOJI_ID_QUERY, {
+			...key,
+			after_emoji_id: UNICODE_EMOJI_ID,
+		});
+		while (custom) {
+			count += 1;
+			if (count >= limit) return count;
+			custom = await fetchOne<Pick<MessageReactionRow, 'emoji_id'>>(FETCH_NEXT_EMOJI_ID_QUERY, {
+				...key,
+				after_emoji_id: custom.emoji_id,
+			});
+		}
+		return count;
 	}
 
 	async checkUserReactionExists(

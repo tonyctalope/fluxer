@@ -390,6 +390,7 @@ export async function setWebAuthnTwoFactor(
 	const updatedUser = await users.patchUpsert(userId, {authenticator_types: authenticatorTypes}, user.toRow());
 	let backupCodes: Array<MfaBackupCode> | null = null;
 	if (enabled) {
+		await users.deleteAllAuthorizedIps(userId);
 		const existingBackupCodes = await users.listMfaBackupCodes(userId);
 		if (existingBackupCodes.every((backupCode) => backupCode.consumed)) {
 			backupCodes = await users.createMfaBackupCodes(userId, AuthUtility.generateBackupCodes());
@@ -658,7 +659,7 @@ export async function getAvailableMfaMethods(ctx: ApiContext, userId: UserID): P
 	}
 	const credentials = await users.listWebAuthnCredentials(userId);
 	const hasPasskeyCredentials = credentials.length > 0;
-	const methods = deriveSudoMethods(user, hasPasskeyCredentials, await hasUnconsumedBackupCodes(ctx, userId), false);
+	const methods = deriveSudoMethods(user, hasPasskeyCredentials, await hasUnconsumedBackupCodes(ctx, userId), null);
 	return {
 		totp: methods.totp,
 		webauthn: methods.webauthn,
@@ -720,8 +721,8 @@ async function consumeWebAuthnChallenge(
 				challenge,
 				expectedContext,
 				userId: userId?.toString(),
-				ticket,
-				cached,
+				cachedContext: cached?.context,
+				cachedUserId: cached?.userId,
 				contextMatches: cached?.context === expectedContext,
 				userIdMatches: userId === undefined || cached?.userId === undefined || cached?.userId === userId.toString(),
 				ticketMatches: ticket === undefined || cached?.ticket === undefined || cached?.ticket === ticket,

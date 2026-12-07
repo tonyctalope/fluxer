@@ -22,6 +22,7 @@ import {
 } from '@app/features/messaging/state/MessageQueueStateMachine';
 import {planTextareaAttachmentCancellation} from '@app/features/messaging/state/TextareaAttachmentUploadCancellation';
 import {
+	abortMultipartAttachmentUploads,
 	canUsePresignedAttachmentUploads,
 	completeMultipartAttachmentUploads,
 	type MultipartAttachmentUpload,
@@ -73,6 +74,12 @@ const YOUR_MESSAGE_COULD_NOT_BE_DELIVERED_THIS_IS_DESCRIPTOR = msg({
 	message:
 		"Your message could not be delivered. This is usually because you don't share a community with the recipient or the recipient is only accepting direct messages from friends. You may also need to adjust your own direct message privacy settings in {directMessagePrivacySettingsPath}.",
 	comment: 'Label in the message queue state.',
+});
+const COMMUNITY_MEMBER_DMS_DISABLED_DESCRIPTOR = msg({
+	message:
+		"Your message could not be delivered. A community you share with this person has turned off direct messages between members who aren't friends.",
+	comment:
+		'System message in a DM after a send fails because the only community the two people share has turned off direct messages between members who are not friends.',
 });
 const YOUR_MESSAGE_COULD_NOT_BE_DELIVERED_YOU_NEED_DESCRIPTOR = msg({
 	message: 'Your message could not be delivered. You need to claim your account to send direct messages.',
@@ -223,6 +230,10 @@ function isFileTooLargeError(error: HttpError): boolean {
 
 function isDMRestrictedError(error: HttpError): boolean {
 	return getApiErrorBody(error)?.code === APIErrorCodes.CANNOT_SEND_MESSAGES_TO_USER;
+}
+
+function isCommunityMemberDmsDisabledError(error: HttpError): boolean {
+	return getApiErrorBody(error)?.code === APIErrorCodes.COMMUNITY_MEMBER_DMS_DISABLED;
 }
 
 function getUnclaimedAccountErrorCode(error: HttpError): string | undefined {
@@ -434,7 +445,7 @@ class MessageQueue extends Queue<MessageQueuePayload, RestResponse<Message> | un
 	}
 
 	cancelRequest(nonce: string): void {
-		logger.info('Cancel message send:', nonce);
+		logger.debug('Cancel message send:', nonce);
 		const messageUpload = CloudUpload.getMessageUpload(nonce);
 		if (messageUpload) {
 			this.cancelTextareaAttachmentUploads(messageUpload.attachments.map((attachment) => attachment.id));
@@ -452,7 +463,7 @@ class MessageQueue extends Queue<MessageQueuePayload, RestResponse<Message> | un
 			}
 			const retryAfter = completion.retry.retryAfter;
 			const delay = retryAfter === undefined ? this.defaultRetryAfter : retryAfter;
-			logger.info(`Pausing immediate send retry for ${delay}ms due to retry request`);
+			logger.debug(`Pausing immediate send retry for ${delay}ms due to retry request`);
 			await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
 		}
 	}
@@ -797,7 +808,7 @@ class MessageQueue extends Queue<MessageQueuePayload, RestResponse<Message> | un
 				});
 			} catch (error) {
 				if (isAbortError(error)) {
-					this.abortRemainingMultipartUploads(channelId, multipartUploadsToComplete);
+					abortMultipartAttachmentUploads(channelId, multipartUploadsToComplete);
 					return null;
 				}
 				if (exceedsMultipartFallbackRequestSize(files)) {
@@ -810,7 +821,7 @@ class MessageQueue extends Queue<MessageQueuePayload, RestResponse<Message> | un
 				}
 				logger.warn('Presigned attachment upload failed; falling back to multipart message upload', error);
 				CloudUpload.updateSendingProgress(nonce, 0);
-				this.abortRemainingMultipartUploads(channelId, multipartUploadsToComplete);
+				abortMultipartAttachmentUploads(channelId, multipartUploadsToComplete);
 				return {attachments: rawAttachments, files};
 			}
 			if (multipartUploadsToComplete.length > 0) {
@@ -955,13 +966,6 @@ class MessageQueue extends Queue<MessageQueuePayload, RestResponse<Message> | un
 		}
 	}
 
-	private abortRemainingMultipartUploads(channelId: string, uploads: Array<MultipartAttachmentUpload>): void {
-		if (uploads.length === 0) return;
-		logger.debug(
-			`Leaving ${uploads.length} multipart ${uploads.length === 1 ? 'upload' : 'uploads'} for server to GC in channel ${channelId}`,
-		);
-	}
-
 	private async sendMultipartMessage(
 		channelId: string,
 		requestBody: MessageCreateRequest,
@@ -1053,6 +1057,11 @@ class MessageQueue extends Queue<MessageQueuePayload, RestResponse<Message> | un
 		}
 		if (!(error instanceof HttpError)) {
 			this.showErrorModal(error, channelId, hasAttachments);
+			return;
+		}
+		if (isCommunityMemberDmsDisabledError(error)) {
+			const systemMessage = createSystemMessage(channelId, i18n._(COMMUNITY_MEMBER_DMS_DISABLED_DESCRIPTOR));
+			MessageCommands.createOptimistic(channelId, systemMessage.toJSON());
 			return;
 		}
 		if (isDMRestrictedError(error)) {

@@ -15,7 +15,7 @@ import {useMessageListKeyboardNavigation} from '@app/features/messaging/hooks/us
 import {useMessageSelectionCopyForMessages} from '@app/features/messaging/hooks/useMessageSelectionCopy';
 import {NearViewportSurfaceContext} from '@app/features/messaging/hooks/useNearViewport';
 import type {Message} from '@app/features/messaging/models/MessagingMessage';
-import {focusChannelTextareaAfterNavigation} from '@app/features/messaging/utils/ChannelTextareaFocusUtils';
+import {focusMessageAfterJump} from '@app/features/messaging/utils/ChannelTextareaFocusUtils';
 import {goToMessage} from '@app/features/messaging/utils/MessageNavigator';
 import Permission from '@app/features/permissions/state/Permission';
 import {formatPermissionLabel} from '@app/features/permissions/utils/PermissionUtils';
@@ -77,7 +77,7 @@ export const ChannelPinsContent = observer(({channel, onJump}: ChannelPinsConten
 	const hasMore = ChannelPins.getHasMore(channel.id);
 	const isLoading = ChannelPins.getIsLoading(channel.id);
 	const isDMChannel = channel.type === ChannelTypes.DM || channel.type === ChannelTypes.GROUP_DM;
-	const canUnpin = isDMChannel || Permission.can(Permissions.MANAGE_MESSAGES, channel);
+	const canUnpin = isDMChannel || Permission.can(Permissions.PIN_MESSAGES, channel);
 	const mobileLayout = MobileLayout;
 	const scrollerRef = useRef<ScrollerHandle | null>(null);
 	const resolvePinnedScrollSurface = useMemo(() => () => scrollerRef.current?.getViewportElement() ?? null, []);
@@ -153,7 +153,7 @@ export const ChannelPinsContent = observer(({channel, onJump}: ChannelPinsConten
 	const handleJump = (channelId: string, messageId: string) => {
 		goToMessage(channelId, messageId);
 		onJump?.();
-		focusChannelTextareaAfterNavigation(channelId);
+		focusMessageAfterJump(channelId, messageId);
 	};
 	const handleTap = (message: Message) => {
 		if (mobileLayout.enabled) {

@@ -2,6 +2,12 @@
 
 import {PurchaseBlockedReasons} from '@fluxer/constants/src/AccountTierConstants';
 import type {ValueOf} from '@fluxer/constants/src/ValueOf';
+import {
+	countOperatorPassCertificateNameCharacters,
+	OPERATOR_PASS_CERTIFICATE_NAME_MAX_CODE_UNITS,
+	OPERATOR_PASS_CERTIFICATE_NAME_MAX_LENGTH,
+	OPERATOR_PASS_WALL_NAME_MAX_LENGTH,
+} from '@fluxer/schema/src/domains/operator_pass/OperatorPassNames';
 import {OPERATOR_PASS_WALL_QUOTE_MAX_CODE_UNITS} from '@fluxer/schema/src/domains/operator_pass/OperatorPassWallQuote';
 import {CnpjSchema} from '@fluxer/schema/src/domains/premium/Cnpj';
 import {
@@ -13,13 +19,20 @@ import {
 import {DiscriminatorType, UsernameType} from '@fluxer/schema/src/primitives/UserValidators';
 import {z} from 'zod';
 
+export {
+	OPERATOR_PASS_CERTIFICATE_NAME_MAX_CODE_UNITS,
+	OPERATOR_PASS_CERTIFICATE_NAME_MAX_LENGTH,
+	OPERATOR_PASS_WALL_NAME_MAX_LENGTH,
+	truncateOperatorPassCertificateName,
+} from '@fluxer/schema/src/domains/operator_pass/OperatorPassNames';
+
 export const OPERATOR_PASS_PHASES = ['early_bird', 'standard'] as const;
 
 export type OperatorPassPhase = (typeof OPERATOR_PASS_PHASES)[number];
 
 export const OperatorPassPhaseSchema = createNamedStringLiteralUnion(
 	[
-		['early_bird', 'EARLY_BIRD', 'Sales are open at the early bird price'],
+		['early_bird', 'EARLY_BIRD', 'Bought at the launch price'],
 		['standard', 'STANDARD', 'Sales are open at the standard price'],
 	],
 	'Operator Pass sale phase',
@@ -83,8 +96,6 @@ export const OperatorPassPurchaseBlockedReasonSchema = createNamedStringLiteralU
 	'Why the current account cannot buy passes',
 );
 
-export const OPERATOR_PASS_WALL_NAME_MAX_LENGTH = 32;
-
 export const OPERATOR_PASS_MAX_QUANTITY = 100;
 
 export const OPERATOR_PASS_DELIVERY_WAIVER_VERSION = 'delivery-waiver-2026-10-30';
@@ -94,31 +105,6 @@ export const OPERATOR_PASS_DELIVERY_COUNTRY_VERSION = 'delivery-country-2026-10-
 export const OPERATOR_PASS_DELIVERY_BUSINESS_VERSION = 'delivery-business-2026-10-30';
 
 export const OPERATOR_PASS_VISIONARY_BOX_VERSION = 'visionary-terms-2026-10-31';
-
-export const OPERATOR_PASS_CERTIFICATE_NAME_MAX_LENGTH = 48;
-
-export const OPERATOR_PASS_CERTIFICATE_NAME_MAX_CODE_UNITS = OPERATOR_PASS_CERTIFICATE_NAME_MAX_LENGTH * 8;
-
-const GRAPHEMES = new Intl.Segmenter('en', {granularity: 'grapheme'});
-
-export function countOperatorPassCertificateNameCharacters(name: string): number {
-	let count = 0;
-	for (const _ of GRAPHEMES.segment(name)) {
-		count++;
-	}
-	return count;
-}
-
-export function truncateOperatorPassCertificateName(name: string): string {
-	let end = 0;
-	let count = 0;
-	for (const {segment} of GRAPHEMES.segment(name)) {
-		if (count === OPERATOR_PASS_CERTIFICATE_NAME_MAX_LENGTH) break;
-		end += segment.length;
-		count++;
-	}
-	return name.slice(0, end);
-}
 
 export const OperatorPassCertificateNameType = z
 	.string()
@@ -205,12 +191,8 @@ export type OperatorPassHolderResponse = z.infer<typeof OperatorPassHolderRespon
 export const OperatorPassStateResponse = z.object({
 	phase: OperatorPassPhaseSchema,
 	now: z.iso.datetime().describe('The server time the state was computed at'),
-	price_rises_at: z.iso
-		.datetime()
-		.nullable()
-		.describe('When the early bird price ends, null while no sale date is set'),
 	currency: OperatorPassCurrencySchema,
-	price_minor: z.number().int().describe('Current price of one pass in minor units'),
+	price_minor: z.number().int().describe('Price of one pass in minor units'),
 	max_quantity: z
 		.number()
 		.int()
@@ -218,11 +200,6 @@ export const OperatorPassStateResponse = z.object({
 	withdrawal_rule: OperatorPassWithdrawalRuleResponse.nullable().describe(
 		'A country rule that keeps the right of withdrawal after delivery, null when the right ends once the certificate is delivered',
 	),
-	standard_price_minor: z
-		.number()
-		.int()
-		.nullable()
-		.describe('Price of one pass after the early bird phase in minor units, null when no standard price is set'),
 	quote: z.string().describe('Signed price quote to send back with checkout'),
 	holder: OperatorPassHolderResponse.nullable().describe('The passes held by the current account, null otherwise'),
 	purchase_blocked_reason: OperatorPassPurchaseBlockedReasonSchema.nullable().describe(
@@ -296,18 +273,6 @@ export const OperatorPassCheckoutResponse = z.object({
 });
 
 export type OperatorPassCheckoutResponse = z.infer<typeof OperatorPassCheckoutResponse>;
-
-export const OperatorPassWaitlistUnsubscribeQuery = z.object({
-	token: z.string().trim().min(1).max(256).optional().describe('Unsubscribe token from the email'),
-});
-
-export type OperatorPassWaitlistUnsubscribeQuery = z.infer<typeof OperatorPassWaitlistUnsubscribeQuery>;
-
-export const OperatorPassWaitlistUnsubscribeResponse = z.object({
-	status: z.literal('unsubscribed'),
-});
-
-export type OperatorPassWaitlistUnsubscribeResponse = z.infer<typeof OperatorPassWaitlistUnsubscribeResponse>;
 
 export const OperatorPassPriceChangedErrorData = z.object({
 	phase: OperatorPassPhaseSchema,

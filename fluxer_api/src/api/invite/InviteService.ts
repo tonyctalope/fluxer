@@ -10,11 +10,16 @@ import {
 	vanityCodeToInviteCode,
 } from '@app/api/BrandedTypes';
 import type {ChannelService} from '@app/api/channel/services/ChannelService';
-import {THREAD_FEATURE_CHANNEL_TYPES, type ThreadViewer} from '@app/api/experiment/ChannelThreadsGate';
+import {THREAD_CHANNEL_TYPES, type ThreadViewer} from '@app/api/experiment/ChannelThreadsGate';
 import type {GuildAuditLogService} from '@app/api/guild/GuildAuditLogService';
 import type {GuildService} from '@app/api/guild/services/GuildService';
 import {enqueueEndGuildVisitsForCode} from '@app/api/guild/visits/GuildVisitLifecycle';
-import {emitGuildJoinRefused, emitInviteCreated, emitInviteDeleted} from '@app/api/infrastructure/activity/GuildEvents';
+import {
+	emitGuildJoinRefused as emitGuildJoinRefusedActivity,
+	emitInviteCreated as emitInviteCreatedActivity,
+	emitInviteDeleted as emitInviteDeletedActivity,
+} from '@app/api/infrastructure/activity/GuildEvents';
+import {emitGuildJoinRefused, emitInviteCreated, emitInviteDeleted} from '@app/api/infrastructure/events/DomainEvents';
 import type {InviteRepository} from '@app/api/invite/InviteRepository';
 import {Logger} from '@app/api/Logger';
 import type {LimitConfigService} from '@app/api/limits/LimitConfigService';
@@ -26,6 +31,7 @@ import {assertAccountNotLimited} from '@app/api/user/AccountLimit';
 import {assertTierAllows, NO_TIER_CONTEXT, type TierContext} from '@app/api/user/AccountTier';
 import * as RandomUtils from '@app/api/utils/RandomUtils';
 import {TierGatedActions} from '@fluxer/constants/src/AccountTierConstants';
+import {APIErrorCodes} from '@fluxer/constants/src/ApiErrorCodes';
 import {AuditLogActionType} from '@fluxer/constants/src/AuditLogActionType';
 import {ChannelTypes, InviteTypes, Permissions} from '@fluxer/constants/src/ChannelConstants';
 import {GuildFeatures, GuildOperations, JoinSourceTypes} from '@fluxer/constants/src/GuildConstants';
@@ -33,6 +39,7 @@ import {MAX_GUILD_INVITES} from '@fluxer/constants/src/LimitConstants';
 import {InvalidChannelTypeError} from '@fluxer/errors/src/domains/channel/InvalidChannelTypeError';
 import {UnknownChannelError} from '@fluxer/errors/src/domains/channel/UnknownChannelError';
 import {FeatureTemporarilyDisabledError} from '@fluxer/errors/src/domains/core/FeatureTemporarilyDisabledError';
+import {InternalServerError} from '@fluxer/errors/src/domains/core/InternalServerError';
 import {MissingPermissionsError} from '@fluxer/errors/src/domains/core/MissingPermissionsError';
 import {MaxGuildInvitesError} from '@fluxer/errors/src/domains/guild/MaxGuildInvitesError';
 import {InvitesDisabledError} from '@fluxer/errors/src/domains/invite/InvitesDisabledError';
@@ -44,6 +51,7 @@ import type {
 } from '@fluxer/schema/src/domains/invite/InviteSchemas';
 
 const INVITE_USE_RESERVATION_EXTRA_ATTEMPTS = 8;
+const INVITE_CODE_ATTEMPTS = 5;
 
 interface GetChannelInvitesParams {
 	userId: UserID;
@@ -71,6 +79,7 @@ interface AcceptInviteParams {
 	inviteCode: InviteCode;
 	requestCache: RequestCache;
 	tierContext: TierContext;
+	ip?: string | null;
 }
 
 interface DeleteInviteParams {
@@ -171,7 +180,7 @@ export class InviteService {
 			viewer,
 			channelId,
 		});
-		if (THREAD_FEATURE_CHANNEL_TYPES.has(channel.type)) {
+		if (THREAD_CHANNEL_TYPES.has(channel.type)) {
 			throw new InvalidChannelTypeError();
 		}
 		if (!channel.guildId) {
@@ -189,8 +198,7 @@ export class InviteService {
 					return {invite: existingInvite, isNew: false};
 				}
 			}
-			const newInvite = await this.inviteRepository.create({
-				code: this.createRandomInviteCode(),
+			const newInvite = await this.createInviteWithRandomCode({
 				type: InviteTypes.GROUP_DM,
 				guild_id: null,
 				channel_id: channelId,
@@ -235,8 +243,7 @@ export class InviteService {
 		if (existingInvites.length >= inviteLimit) {
 			throw new MaxGuildInvitesError(inviteLimit);
 		}
-		const newInvite = await this.inviteRepository.create({
-			code: this.createRandomInviteCode(),
+		const newInvite = await this.createInviteWithRandomCode({
 			type: InviteTypes.GUILD,
 			guild_id: channel.guildId,
 			channel_id: channelId,
@@ -253,12 +260,13 @@ export class InviteService {
 				action: 'create',
 				auditLogReason,
 			});
-			await emitInviteCreated(newInvite);
+			await emitInviteCreatedActivity(newInvite);
+			emitInviteCreated(newInvite);
 		}
 		return {invite: newInvite, isNew: true};
 	}
 
-	async acceptInvite({userId, inviteCode, requestCache, tierContext}: AcceptInviteParams): Promise<Invite> {
+	async acceptInvite({userId, inviteCode, requestCache, tierContext, ip}: AcceptInviteParams): Promise<Invite> {
 		const invite = await this.findInviteWithLowercaseFallback(inviteCode);
 		if (!invite) throw new UnknownInviteError();
 		if (invite.maxUses > 0 && invite.uses >= invite.maxUses) {
@@ -309,14 +317,19 @@ export class InviteService {
 		});
 		if (guild.features.has(GuildFeatures.INVITES_DISABLED)) {
 			if (!existingMember) {
-				await emitGuildJoinRefused({guildId: guild.id, userId, joinSource: isVanityInvite ? 'vanity' : 'invite'});
+				await emitGuildJoinRefusedActivity({
+					guildId: guild.id,
+					userId,
+					joinSource: isVanityInvite ? 'vanity' : 'invite',
+				});
+				emitGuildJoinRefused({guildId: guild.id, userId, joinSource: isVanityInvite ? 'vanity' : 'invite'});
 			}
 			throw new InvitesDisabledError();
 		}
 		if (existingMember) {
 			return invite;
 		}
-		await this.guildService.moderation.checkUserBanStatus({userId, guildId: invite.guildId});
+		await this.guildService.moderation.checkUserBanStatus({userId, guildId: invite.guildId, ip});
 		if (invite.temporary) {
 			const hasPresence = await this.apiContext.services.gateway.hasActivePresence(userId);
 			if (!hasPresence) {
@@ -336,6 +349,7 @@ export class InviteService {
 				sourceInviteCode: isVanityInvite ? undefined : invite.code,
 				inviterId: isVanityInvite ? undefined : (invite.inviterId ?? undefined),
 				tierContext,
+				ip,
 			}),
 		);
 		if (invite.temporary) {
@@ -344,8 +358,17 @@ export class InviteService {
 		return this.completeInviteUse(reservedInvite, {deleteWhenExhausted: !isVanityInvite});
 	}
 
-	private createRandomInviteCode(): InviteCode {
-		return createInviteCode(RandomUtils.randomString(8));
+	private async createInviteWithRandomCode(
+		params: Omit<Parameters<InviteRepository['create']>[0], 'code'>,
+	): Promise<Invite> {
+		for (let attempt = 0; attempt < INVITE_CODE_ATTEMPTS; attempt++) {
+			const invite = await this.inviteRepository.create({
+				...params,
+				code: createInviteCode(RandomUtils.randomString(8)),
+			});
+			if (invite) return invite;
+		}
+		throw new InternalServerError({code: APIErrorCodes.INTERNAL_SERVER_ERROR});
 	}
 
 	private findReusableInvite(invites: Array<Invite>, criteria: ReusableInviteCriteria): Invite | undefined {
@@ -433,7 +456,7 @@ export class InviteService {
 	private resolveInviteLimit(guildFeatures?: Iterable<string> | null): number {
 		const limit = MAX_GUILD_INVITES;
 		const ctx = createLimitMatchContext({guildFeatures});
-		return resolveLimitSafe(this.limitConfigService.getConfigSnapshot(), ctx, 'max_guild_invites', limit);
+		return resolveLimitSafe(this.limitConfigService.getConfigSnapshot(), ctx, 'max_guild_invites', limit, 'guild');
 	}
 
 	async deleteInvite({userId, viewer, inviteCode}: DeleteInviteParams, auditLogReason?: string | null): Promise<void> {
@@ -475,7 +498,8 @@ export class InviteService {
 			action: 'delete',
 			auditLogReason,
 		});
-		await emitInviteDeleted(invite);
+		await emitInviteDeletedActivity(invite);
+		emitInviteDeleted(invite);
 	}
 
 	async dispatchInviteCreate(

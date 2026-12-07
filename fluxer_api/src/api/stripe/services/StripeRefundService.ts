@@ -5,6 +5,7 @@ import {alertSupport} from '@app/api/billing/BillingSupportAlert';
 import {Config} from '@app/api/Config';
 import {Logger} from '@app/api/Logger';
 import {getBillingRepository, getKVClient, getWorkerService} from '@app/api/middleware/ServiceRegistry';
+import type {GiftCode} from '@app/api/models/GiftCode';
 import type {User} from '@app/api/models/User';
 import {
 	type GooglePlayRefundTarget,
@@ -18,6 +19,7 @@ import {extractId} from '@app/api/stripe/StripeUtils';
 import {type BillingEmailJob, enqueueBillingEmail} from '@app/api/stripe/services/BillingEmailService';
 import {primaryInvoiceLine} from '@app/api/stripe/services/BillingInvoiceDetails';
 import {addCalendarMonths} from '@app/api/stripe/services/BillingNoticeSchedule';
+import {sortGiftCodesByCreation, splitGiftOrderAmount} from '@app/api/stripe/services/GiftCodeMinting';
 import {
 	isProRataWithdrawal,
 	opensPlutoniumWithdrawalPeriod,
@@ -36,6 +38,7 @@ import {
 	refundCooldownExpiresAt,
 	SELF_SERVE_REFUND_WINDOW_DAYS,
 } from '@app/api/stripe/services/RefundAllowance';
+import {MANUAL_GIFT_ORDER_PRODUCT_TYPE} from '@app/api/stripe/services/StripeManualGiftOrderHandler';
 import type {StripeSubscriptionService} from '@app/api/stripe/services/StripeSubscriptionService';
 import type {UserRepository} from '@app/api/user/repositories/UserRepository';
 import {FeatureNotAvailableSelfHostedError} from '@fluxer/errors/src/domains/core/FeatureNotAvailableSelfHostedError';
@@ -57,9 +60,14 @@ import type Stripe from 'stripe';
 const PIX_EXACT_AMOUNT_REFUND_SHORTFALL_CENTS = 1;
 const WITHDRAWAL_RECORD_KEY_PREFIX = 'plutonium_withdrawal:';
 const WITHDRAWAL_RECORD_TTL_SECONDS = seconds('60 days');
+const WITHDRAWAL_QUOTE_KEY_PREFIX = 'plutonium_withdrawal_quote:';
 
 function withdrawalRecordKey(userId: UserID, purchaseId: string): string {
 	return `${WITHDRAWAL_RECORD_KEY_PREFIX}${userId.toString()}:${purchaseId}`;
+}
+
+function withdrawalQuoteKey(userId: UserID, purchaseId: string, quotedAt: string): string {
+	return `${WITHDRAWAL_QUOTE_KEY_PREFIX}${userId.toString()}:${purchaseId}:${quotedAt}`;
 }
 
 const WITHDRAWAL_STUCK_AFTER_MS = seconds('2 minutes') * 1000;
@@ -170,6 +178,17 @@ function resolveInvoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
 	return extractId(invoice.parent?.subscription_details?.subscription ?? null);
 }
 
+function giftUsage(gift: GiftCode): {startedAt: Date; endsAt: Date} | null {
+	if (!gift.redeemedAt || !gift.durationMonths) {
+		return null;
+	}
+	const redeemedAtUnix = Math.floor(gift.redeemedAt.getTime() / 1000);
+	return {
+		startedAt: gift.redeemedAt,
+		endsAt: new Date(addCalendarMonths(redeemedAtUnix, gift.durationMonths) * 1000),
+	};
+}
+
 export class StripeRefundService {
 	constructor(
 		private readonly stripe: Stripe | null,
@@ -278,7 +297,13 @@ export class StripeRefundService {
 
 	private async giftTargets(user: User): Promise<Array<RefundTarget>> {
 		return (await this.userRepository.findPaymentsByUserId(user.id))
-			.filter((payment) => payment.isGift && payment.status === 'completed' && payment.paymentIntentId)
+			.filter(
+				(payment) =>
+					payment.isGift &&
+					payment.status === 'completed' &&
+					payment.paymentIntentId &&
+					payment.productType !== MANUAL_GIFT_ORDER_PRODUCT_TYPE,
+			)
 			.map((payment) => ({
 				provider: 'stripe' as const,
 				invoiceId: payment.checkoutSessionId,
@@ -502,6 +527,10 @@ export class StripeRefundService {
 		if (issued.length === 0) {
 			throw lastError instanceof StripeError ? lastError : new StripeError('Failed to refund recent purchases');
 		}
+		const requested = issued.filter(({refund}) => refund.status !== 'failed' && refund.status !== 'canceled');
+		if (requested.length > 0) {
+			await this.startRefundCooldown(user, new Date(Math.max(...requested.map(({refund}) => refund.created)) * 1000));
+		}
 		for (const {target, error} of failed) {
 			await alertSupport({
 				dedupeKey: `self-serve-refund-payment:${target.invoiceId}`,
@@ -567,7 +596,14 @@ export class StripeRefundService {
 	async getWithdrawals(userId: UserID): Promise<Array<PlutoniumWithdrawalResponse>> {
 		if (Config.instance.selfHosted || !this.stripe) return [];
 		const user = await this.getRequiredUser(userId);
-		return (await this.listWithdrawablePurchases(user, new Date())).map((purchase) => purchase.response);
+		const purchases = await this.listWithdrawablePurchases(user, new Date());
+		const kv = getKVClient();
+		await Promise.all(
+			purchases.map(({response}) =>
+				kv.setex(withdrawalQuoteKey(user.id, response.id, response.quoted_at), WITHDRAWAL_QUOTE_MAX_AGE_MS / 1000, '1'),
+			),
+		);
+		return purchases.map((purchase) => purchase.response);
 	}
 
 	async withdraw({
@@ -617,9 +653,11 @@ export class StripeRefundService {
 		if (!(await kv.setnx(recordKey, record, WITHDRAWAL_RECORD_TTL_SECONDS))) {
 			return storedWithdrawal((await kv.get(recordKey)) ?? record, user.id.toString(), purchaseId);
 		}
-		const refunds = (await this.withdrawalRefunds(purchase, honouredQuoteTime(purchase, receivedAt, quotedAt))).filter(
-			({amountMinor}) => amountMinor > 0,
-		);
+		const issuedQuote =
+			quotedAt && (await kv.get(withdrawalQuoteKey(user.id, purchaseId, quotedAt.toISOString()))) ? quotedAt : null;
+		const refunds = (
+			await this.withdrawalRefunds(purchase, honouredQuoteTime(purchase, receivedAt, issuedQuote))
+		).filter(({amountMinor}) => amountMinor > 0);
 		const issued: Array<IssuedRefund> = [];
 		for (const {target, amountMinor} of refunds) {
 			try {
@@ -788,14 +826,35 @@ export class StripeRefundService {
 		const refunds: Array<WithdrawalRefund> = [];
 		for (const target of purchase.targets) {
 			const proRata = purchase.rule !== 'brazil' && isProRataWithdrawal(await this.withdrawalMetadata(target));
+			const giftOrderMinor = await this.giftOrderWithdrawalMinor(target, proRata, at);
 			refunds.push({
 				target,
-				amountMinor: proRata
-					? proRataWithdrawalRefundMinor(target.amountPaidCents, await this.serviceUsage(target), at)
-					: target.amountPaidCents,
+				amountMinor:
+					giftOrderMinor ??
+					(proRata
+						? proRataWithdrawalRefundMinor(target.amountPaidCents, await this.serviceUsage(target), at)
+						: target.amountPaidCents),
 			});
 		}
 		return refunds;
+	}
+
+	private async giftOrderWithdrawalMinor(target: RefundTarget, proRata: boolean, at: Date): Promise<number | null> {
+		if (!target.invoiceId.startsWith('cs_') || !target.paymentIntentId) {
+			return null;
+		}
+		const codes = sortGiftCodesByCreation(
+			await this.userRepository.findGiftCodesByPaymentIntent(target.paymentIntentId),
+		);
+		if (codes.length <= 1) {
+			return null;
+		}
+		const units = splitGiftOrderAmount(target.amountPaidCents, codes.length);
+		return codes.reduce(
+			(sum, code, index) =>
+				sum + (proRata ? proRataWithdrawalRefundMinor(units[index], giftUsage(code), at) : units[index]),
+			0,
+		);
 	}
 
 	private async serviceUsage(target: RefundTarget): Promise<{startedAt: Date; endsAt: Date} | null> {
@@ -807,14 +866,7 @@ export class StripeRefundService {
 		const gift = target.paymentIntentId
 			? await this.userRepository.findGiftCodeByPaymentIntent(target.paymentIntentId)
 			: null;
-		if (!gift?.redeemedAt || !gift.durationMonths) {
-			return null;
-		}
-		const redeemedAtUnix = Math.floor(gift.redeemedAt.getTime() / 1000);
-		return {
-			startedAt: gift.redeemedAt,
-			endsAt: new Date(addCalendarMonths(redeemedAtUnix, gift.durationMonths) * 1000),
-		};
+		return gift ? giftUsage(gift) : null;
 	}
 
 	private async withdrawalMetadata(target: RefundTarget): Promise<Readonly<Record<string, string>> | null> {

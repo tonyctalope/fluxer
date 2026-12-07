@@ -101,6 +101,8 @@ pub(crate) async fn resolve_html(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
+    let page = html_parser::parse_page(&html, &final_url);
+    drop(html);
 
     let final_ctx = ResolveContext {
         url: final_url.clone(),
@@ -109,6 +111,7 @@ pub(crate) async fn resolve_html(
         nsfw_mode: ctx.nsfw_mode,
         media_proxy: ctx.media_proxy,
         self_hosted: ctx.self_hosted,
+        hosted_media_base: ctx.hosted_media_base.clone(),
         youtube_api_key: ctx.youtube_api_key.clone(),
         klipy_api_key: ctx.klipy_api_key.clone(),
         activity_pub_signer: ctx.activity_pub_signer.clone(),
@@ -119,7 +122,7 @@ pub(crate) async fn resolve_html(
         ctx.media_proxy,
         ctx.nsfw_mode,
         &final_url,
-        &html,
+        &page,
     )
     .await
         && !embeds.is_empty()
@@ -128,17 +131,17 @@ pub(crate) async fn resolve_html(
     }
 
     if urls_differ(&ctx.url, &final_url)
-        && let Some(embeds) = try_canonical_activity_pub(ctx, &final_url, &html).await
+        && let Some(embeds) = try_canonical_activity_pub(ctx, &final_url, &page).await
         && !embeds.is_empty()
     {
         return Ok(ResolverResult { embeds });
     }
 
-    let og = html_parser::parse_opengraph(&html);
-    let twitter_card = html_parser::parse_twitter_card(&html);
-
-    let mediawiki_article = fetch_mediawiki_article(&final_ctx, &html).await;
-    let oembed_data = fetch_oembed_data(&final_ctx, &html).await;
+    let mediawiki_article = fetch_mediawiki_article(&final_ctx, &page).await;
+    let oembed_data = fetch_oembed_data(&final_ctx, &page).await;
+    let html_parser::PageMetadata {
+        og, twitter_card, ..
+    } = page;
 
     let mut image_media = resolve_image_media(&final_ctx, &og, oembed_data.as_ref()).await;
     if let Some(first) = image_media.first_mut()
@@ -158,17 +161,22 @@ pub(crate) async fn resolve_html(
         })
         .flatten()
         .filter(|url| is_allowlisted_player_url(url));
-    let open_graph_video_url = (trust_og_video
+    let open_graph_video_is_video = trust_og_video
         || og
             .og_type
             .as_deref()
-            .is_some_and(|og_type| og_type.starts_with("video.")))
-    .then(|| {
-        og.video_primary
+            .is_some_and(|og_type| og_type.starts_with("video."))
+        || og
+            .video_type
             .as_deref()
-            .and_then(|url| resolve_media_url(&final_ctx.url, url))
-    })
-    .flatten();
+            .is_some_and(|video_type| video_type.to_ascii_lowercase().starts_with("video/"));
+    let open_graph_video_url = open_graph_video_is_video
+        .then(|| {
+            og.video_primary
+                .as_deref()
+                .and_then(|url| resolve_media_url(&final_ctx.url, url))
+        })
+        .flatten();
     let open_graph_video_allowlisted = open_graph_video_url
         .as_deref()
         .is_some_and(is_allowlisted_player_url);
@@ -483,6 +491,7 @@ fn optional_oembed_string(value: Option<&str>) -> Option<&str> {
 fn optional_absolute_url(value: Option<&str>) -> Option<String> {
     Url::parse(optional_oembed_string(value)?)
         .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
         .map(|url| url.to_string())
 }
 
@@ -494,15 +503,15 @@ fn urls_differ(a: &Url, b: &Url) -> bool {
 async fn try_canonical_activity_pub(
     ctx: &ResolveContext<'_>,
     final_url: &Url,
-    html: &str,
+    page: &html_parser::PageMetadata,
 ) -> Option<Vec<MessageEmbed>> {
-    let canonical = html_parser::find_canonical_url(html, final_url)?;
-    let canonical_url = Url::parse(&canonical).ok()?;
+    let canonical = page.canonical_url.as_deref()?;
+    let canonical_url = Url::parse(canonical).ok()?;
     if !urls_differ(&canonical_url, final_url) {
         return None;
     }
     let client = ctx.activity_pub_client();
-    let ap_post = activity_pub::fetcher::fetch_activity_pub(client, &canonical).await?;
+    let ap_post = activity_pub::fetcher::fetch_activity_pub(client, canonical).await?;
     let post_url = ap_post
         .url
         .as_deref()
@@ -560,8 +569,9 @@ mod tests {
             ..Default::default()
         });
         let page = url("https://example.com/page");
-        let og = html_parser::parse_opengraph(html);
-        let twitter_card = html_parser::parse_twitter_card(html);
+        let html_parser::PageMetadata {
+            og, twitter_card, ..
+        } = html_parser::parse_page(html, &page);
         let player_url = twitter_card
             .classifying_card
             .as_deref()

@@ -5,13 +5,15 @@ import {Config} from '@app/api/Config';
 import type {GuildDiscoveryRow} from '@app/api/database/types/GuildDiscoveryTypes';
 import {viewerFromCtx} from '@app/api/experiment/ChannelThreadsGate';
 import {guildVisitsOffer} from '@app/api/experiment/GuildVisitsGate';
-import {emitGuildJoinRefused} from '@app/api/infrastructure/activity/GuildEvents';
+import {emitGuildJoinRefused as emitGuildJoinRefusedActivity} from '@app/api/infrastructure/activity/GuildEvents';
+import {emitGuildJoinRefused} from '@app/api/infrastructure/events/DomainEvents';
 import {DefaultUserOnly, LoginRequired} from '@app/api/middleware/AuthMiddleware';
 import {RateLimitMiddleware} from '@app/api/middleware/RateLimitMiddleware';
 import {OpenAPI} from '@app/api/middleware/ResponseTypeMiddleware';
 import {RateLimitConfigs} from '@app/api/RateLimitConfig';
 import type {HonoApp} from '@app/api/types/HonoEnv';
 import {tierContextFrom} from '@app/api/user/AccountTier';
+import {getRequestClientIp} from '@app/api/utils/RequestClientIp';
 import {Validator} from '@app/api/Validator';
 import {Permissions} from '@fluxer/constants/src/ChannelConstants';
 import {DiscoveryApplicationStatus, DiscoveryCategoryLabels} from '@fluxer/constants/src/DiscoveryConstants';
@@ -37,7 +39,7 @@ function ensureDiscoveryEnabled(): void {
 	}
 }
 
-function mapDiscoveryRowToResponse(row: GuildDiscoveryRow) {
+export function mapDiscoveryRowToResponse(row: GuildDiscoveryRow) {
 	return {
 		guild_id: row.guild_id.toString(),
 		status: row.status,
@@ -164,7 +166,8 @@ export function GuildDiscoveryController(app: HonoApp) {
 			const guild = await ctx.get('guildService').data.operations.getGuildSystem(guildId);
 			if (guild.features.has(GuildFeatures.INVITES_DISABLED)) {
 				if (!(await ctx.get('gatewayService').hasGuildMember({guildId, userId: user.id}))) {
-					await emitGuildJoinRefused({guildId, userId: user.id, joinSource: 'discovery'});
+					await emitGuildJoinRefusedActivity({guildId, userId: user.id, joinSource: 'discovery'});
+					emitGuildJoinRefused({guildId, userId: user.id, joinSource: 'discovery'});
 				}
 				throw new InvitesDisabledError();
 			}
@@ -175,6 +178,7 @@ export function GuildDiscoveryController(app: HonoApp) {
 				joinSourceType: JoinSourceTypes.DISCOVERY,
 				requestCache: ctx.get('requestCache'),
 				tierContext: tierContextFrom(ctx),
+				ip: getRequestClientIp(ctx),
 			});
 			return ctx.body(null, 204);
 		},

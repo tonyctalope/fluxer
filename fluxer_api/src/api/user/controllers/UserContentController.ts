@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {Readable} from 'node:stream';
-import {createChannelID, createMessageID} from '@app/api/BrandedTypes';
+import {createChannelID, createGuildID, createMessageID} from '@app/api/BrandedTypes';
 import {viewerFromCtx} from '@app/api/experiment/ChannelThreadsGate';
 import {StorageObjectRangeNotSatisfiableError} from '@app/api/infrastructure/IStorageService';
 import {DefaultUserOnly, LoginRequired} from '@app/api/middleware/AuthMiddleware';
@@ -47,7 +47,7 @@ export function UserContentController(app: HonoApp) {
 				'Retrieves messages where the current user was mentioned. Supports filtering by role mentions, everyone mentions, and specific guilds. Returns paginated list of messages.',
 		}),
 		async (ctx) => {
-			const {limit, roles, everyone, guilds, before} = ctx.req.valid('query');
+			const {limit, roles, everyone, guilds, before, guild_id} = ctx.req.valid('query');
 			const response = await ctx.get('userContentRequestService').listMentions({
 				viewer: viewerFromCtx(ctx),
 				userId: ctx.get('user').id,
@@ -56,6 +56,7 @@ export function UserContentController(app: HonoApp) {
 				roles,
 				guilds,
 				before: before ? createMessageID(before) : undefined,
+				guildId: guild_id ? createGuildID(guild_id) : undefined,
 			});
 			return ctx.json(response);
 		},
@@ -252,7 +253,7 @@ export function UserContentController(app: HonoApp) {
 		},
 	);
 	app.get(
-		'/users/@me/harvest/:harvestId',
+		'/users/@me/harvest/:harvest_id',
 		RateLimitMiddleware(RateLimitConfigs.USER_HARVEST_STATUS),
 		LoginRequired,
 		DefaultUserOnly,
@@ -268,7 +269,7 @@ export function UserContentController(app: HonoApp) {
 				'Retrieves detailed status information for a specific data harvest. Shows progress, completion status, and other metadata about the harvest request.',
 		}),
 		async (ctx) => {
-			const {harvestId} = ctx.req.valid('param');
+			const {harvest_id: harvestId} = ctx.req.valid('param');
 			const harvest = await ctx.get('userContentRequestService').getHarvestStatus({
 				userId: ctx.get('user').id,
 				harvestId,
@@ -277,7 +278,7 @@ export function UserContentController(app: HonoApp) {
 		},
 	);
 	app.get(
-		'/harvest-downloads/:harvestId',
+		'/harvest-downloads/:harvest_id',
 		RateLimitMiddleware(RateLimitConfigs.USER_HARVEST_DOWNLOAD_FILE),
 		Validator('param', HarvestIdParam),
 		Validator('query', HarvestDownloadQuery, (result, ctx) =>
@@ -295,7 +296,7 @@ export function UserContentController(app: HonoApp) {
 				'Streams a completed data harvest archive. Authorised by a signed, expiring token rather than a session, so the link works from the harvest completion email. Only active when presigned harvest downloads are disabled.',
 		}),
 		async (ctx) => {
-			const {harvestId} = ctx.req.valid('param');
+			const {harvest_id: harvestId} = ctx.req.valid('param');
 			const {token} = ctx.req.valid('query');
 			try {
 				const result = await ctx.get('userContentRequestService').streamHarvestDownload({
@@ -329,7 +330,7 @@ export function UserContentController(app: HonoApp) {
 		},
 	);
 	app.get(
-		'/users/@me/harvest/:harvestId/download',
+		'/users/@me/harvest/:harvest_id/download',
 		RateLimitMiddleware(RateLimitConfigs.USER_HARVEST_DOWNLOAD),
 		LoginRequired,
 		DefaultUserOnly,
@@ -345,7 +346,7 @@ export function UserContentController(app: HonoApp) {
 				'Retrieves the download URL for a completed data harvest. The URL is temporary and expires after a set time. Can only be accessed for completed harvests.',
 		}),
 		async (ctx) => {
-			const {harvestId} = ctx.req.valid('param');
+			const {harvest_id: harvestId} = ctx.req.valid('param');
 			const result = await ctx.get('userContentRequestService').getHarvestDownloadUrl({
 				userId: ctx.get('user').id,
 				harvestId,

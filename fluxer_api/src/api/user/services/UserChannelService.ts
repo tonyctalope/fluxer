@@ -14,6 +14,7 @@ import {
 import {personalNotesEnabled} from '@app/api/channel/services/PersonalNotesChannelRepair';
 import type {ThreadViewer} from '@app/api/experiment/ChannelThreadsGate';
 import {emitActivity} from '@app/api/infrastructure/activity/ActivityEvents';
+import {emitProductEvent} from '@app/api/infrastructure/events/ProductEvents';
 import type {IGatewayService} from '@app/api/infrastructure/IGatewayService';
 import type {ISnowflakeService} from '@app/api/infrastructure/ISnowflakeService';
 import type {UserCacheService} from '@app/api/infrastructure/UserCacheService';
@@ -173,6 +174,11 @@ export class UserChannelService {
 		const channel = await this.openOneToOneDMChannel({userId, recipientId, suppressed, userCacheService, requestCache});
 		if (!callingUser.isSystem) {
 			void this.emitDmOpened({userId, recipientId, channelId: channel.id, delivered: !suppressed});
+			emitProductEvent('channel.dm.opened', {
+				user_id: userId.toString(),
+				channel_id: channel.id.toString(),
+				recipient_id: recipientId.toString(),
+			});
 		}
 		return channel;
 	}
@@ -504,7 +510,7 @@ export class UserChannelService {
 			indexed_at: null,
 			version: 1,
 		};
-		const newChannel = await this.channelRepository.channelData.upsert(channelData);
+		const newChannel = await this.channelRepository.channelData.create(channelData);
 		for (const recipientId of allRecipients) {
 			await this.userRepository.openPrivateChannelForUser(recipientId, newChannel);
 		}

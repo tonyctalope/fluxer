@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {createECDH} from 'node:crypto';
+import path from 'node:path';
 import {isConfigObject} from '@fluxer/config/src/config_loader/ConfigObject';
 import {buildNamedFluxerEnvOverrides, readEnvValue} from '@fluxer/config/src/config_loader/EnvironmentOverrides';
 import {
@@ -14,7 +15,9 @@ import {
 import {
 	ACCOUNT_IDENTITY_MODE_NAMES,
 	CACHE_PURGE_ADAPTER_NAMES,
+	KV_MODE_NAMES,
 	type MasterConfig,
+	STORAGE_BACKEND_NAMES,
 	STORE_PRODUCT_SLOT_NAMES,
 	TAG_STYLE_NAMES,
 } from '@fluxer/config/src/MasterConfig';
@@ -23,18 +26,34 @@ let cachedConfig: MasterConfig | null = null;
 
 const MAX_REPORT_RETENTION_DAYS = 36_500;
 
+const DAY_MS = 86_400_000;
+const UPLOADS_TTL_PATTERN = /^(\d+)([mhdwMy])$/;
+const UPLOADS_TTL_UNIT_MS: Record<string, number> = {
+	m: 60_000,
+	h: 3_600_000,
+	d: DAY_MS,
+	w: 7 * DAY_MS,
+	M: 30 * DAY_MS,
+	y: 365 * DAY_MS,
+};
+
+export function parseUploadsTtlMs(value: string): number | null {
+	if (value === 'off') {
+		return null;
+	}
+	const match = UPLOADS_TTL_PATTERN.exec(value);
+	const ms = match ? Number(match[1]) * (UPLOADS_TTL_UNIT_MS[match[2]] ?? Number.NaN) : Number.NaN;
+	if (!Number.isSafeInteger(ms)) {
+		throw new Error(
+			`FLUXER_STORAGE_UPLOADS_TTL must be a number followed by m, h, d, w, M or y, such as 1d, or off, got ${JSON.stringify(value)}`,
+		);
+	}
+	return ms === 0 ? null : ms;
+}
+
 const OFFICIAL_ANDROID_PASSKEY_ORIGINS = [
 	'android:apk-key-hash:keSY4bimyLqZQV7bKXgpa2xYuqXi0qZJzsYtp6gpx7w',
 	'android:apk-key-hash:Ld4qnT0TfBeHMT3Yu2H0WTwqlxgFs-32uDmwqtLndsk',
-];
-
-const DEFAULT_PASSKEY_ORIGINS = [
-	'https://fluxer.app',
-	'https://web.fluxer.app',
-	'https://web.canary.fluxer.app',
-	'https://fluxer.com',
-	'https://canary.fluxer.com',
-	...OFFICIAL_ANDROID_PASSKEY_ORIGINS,
 ];
 
 function defaultConfig(): MasterConfig {
@@ -66,6 +85,12 @@ function defaultConfig(): MasterConfig {
 			kv_mode: 'standalone',
 			media_proxy: 'http://127.0.0.1:8082',
 		},
+		storage: {
+			backend: 's3',
+			root: '',
+			uploads_ttl: '1d',
+			read_only: false,
+		},
 		database: {
 			backend: 'postgres',
 			cassandra: {
@@ -73,6 +98,8 @@ function defaultConfig(): MasterConfig {
 				port: 9042,
 				keyspace: 'fluxer',
 				local_dc: 'datacenter1',
+				consistency: 'local_quorum',
+				serial_consistency: 'local_serial',
 				username: '',
 				password: '',
 			},
@@ -102,6 +129,9 @@ function defaultConfig(): MasterConfig {
 				reports: 'fluxer-reports',
 				harvests: 'fluxer-harvests',
 			},
+			store_id: 'primary',
+			dual_store_enabled: false,
+			fallback_reads_enabled: false,
 		},
 		services: {
 			api: {
@@ -160,10 +190,21 @@ function defaultConfig(): MasterConfig {
 			connection_initiation_secret: '',
 			profile_pseudonym_secret: '',
 			sso_allow_private_addresses: false,
+			sso: {
+				enabled: null,
+				enforced: null,
+				auto_provision: null,
+				issuer: '',
+				client_id: '',
+				client_secret: '',
+				scope: '',
+				display_name: '',
+				allowed_domains: [],
+			},
 			passkeys: {
 				rp_name: 'Fluxer',
 				rp_id: '',
-				additional_allowed_origins: DEFAULT_PASSKEY_ORIGINS,
+				additional_allowed_origins: [],
 			},
 			vapid: {
 				public_key: '',
@@ -223,6 +264,9 @@ function defaultConfig(): MasterConfig {
 			youtube: {
 				api_key: '',
 			},
+			unfurl: {
+				enabled: true,
+			},
 			cache_purge: {
 				adapter: 'none',
 				http: {
@@ -269,9 +313,7 @@ function defaultConfig(): MasterConfig {
 			age_policy: {},
 		},
 		payment_disputes: {},
-		operator_pass: {
-			grace_minutes: 30,
-		},
+		operator_pass: {},
 		dev: {
 			relax_registration_rate_limits: false,
 			disable_rate_limits: false,
@@ -349,6 +391,7 @@ function validateSingleEmail(value: string, name: string): void {
 
 const EMAIL_DOMAIN_PATTERN =
 	/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const EMAIL_TEMPLATE_KEY_PATTERN = /^[a-z][a-z0-9_]{0,63}$/u;
 const DEFAULT_SMTP_PORT = 587;
 const SMTP_HEADER_NAME_PATTERN = /^[\x21-\x39\x3b-\x7e]+$/u;
 const SMTP_HEADER_VALUE_PATTERN = /^[\x20-\x7e\t]*$/u;
@@ -386,21 +429,48 @@ function validateSmtpHeaders(headers: unknown, envName: string): void {
 	}
 }
 
+function normalizeEmailOutboxConfig(config: MasterConfig): void {
+	const templates = config.integrations.email.outbox_templates;
+	if (templates === undefined) return;
+	const normalized = [...new Set(templates.map((template) => template.trim().toLowerCase()))];
+	if (normalized.includes('all') && normalized.length > 1) {
+		throw new Error('FLUXER_EMAIL_OUTBOX_TEMPLATES must be either all or a list of email templates');
+	}
+	for (const template of normalized) {
+		if (!EMAIL_TEMPLATE_KEY_PATTERN.test(template)) {
+			throw new Error(
+				`FLUXER_EMAIL_OUTBOX_TEMPLATES entry ${JSON.stringify(template)} must be an email template such as email_verification`,
+			);
+		}
+	}
+	config.integrations.email.outbox_templates = normalized;
+}
+
 function normalizeEmailFallbackConfig(config: MasterConfig): void {
 	const email = config.integrations.email;
 	if (!email.fallback) return;
-	const {domains, smtp}: Partial<NonNullable<typeof email.fallback>> = email.fallback;
+	const {domains, smtp, failover}: Partial<NonNullable<typeof email.fallback>> = email.fallback;
+	if (failover !== undefined) assertBoolean(failover, 'FLUXER_EMAIL_FALLBACK_FAILOVER');
+	if (!domains?.length && !smtp && failover !== true) {
+		delete email.fallback;
+		return;
+	}
 	const missing = (envName: string) => new Error(`${envName} is required when an email fallback provider is set`);
-	if (!domains?.length) throw missing('FLUXER_EMAIL_FALLBACK_DOMAINS');
+	if (!domains?.length && failover !== true) throw missing('FLUXER_EMAIL_FALLBACK_DOMAINS');
 	if (!smtp?.host?.trim()) throw missing('FLUXER_EMAIL_FALLBACK_SMTP_HOST');
 	if (!smtp.username?.trim()) throw missing('FLUXER_EMAIL_FALLBACK_SMTP_USERNAME');
 	if (!smtp.password?.trim()) throw missing('FLUXER_EMAIL_FALLBACK_SMTP_PASSWORD');
 	const port: unknown = smtp.port ?? DEFAULT_SMTP_PORT;
 	assertIntegerInRange(port, 'FLUXER_EMAIL_FALLBACK_SMTP_PORT', 1, 65_535);
 	validateSmtpHeaders(smtp.headers, 'FLUXER_EMAIL_FALLBACK_SMTP_HEADERS');
-	const normalizedDomains = domains.map((domain) => domain.trim().toLowerCase());
+	const normalizedDomains = (domains ?? []).map((domain) => domain.trim().toLowerCase());
 	if (normalizedDomains.includes('*') && new Set(normalizedDomains).size > 1) {
 		throw new Error('FLUXER_EMAIL_FALLBACK_DOMAINS must be either * or a list of domains');
+	}
+	if (failover === true && normalizedDomains.includes('*')) {
+		throw new Error(
+			'FLUXER_EMAIL_FALLBACK_FAILOVER needs a primary relay, so FLUXER_EMAIL_FALLBACK_DOMAINS cannot be *',
+		);
 	}
 	for (const domain of normalizedDomains) {
 		if (domain !== '*' && !EMAIL_DOMAIN_PATTERN.test(domain)) {
@@ -409,7 +479,11 @@ function normalizeEmailFallbackConfig(config: MasterConfig): void {
 			);
 		}
 	}
-	email.fallback = {domains: [...new Set(normalizedDomains)], smtp: {...smtp, port}};
+	email.fallback = {
+		domains: [...new Set(normalizedDomains)],
+		failover: failover === true,
+		smtp: {...smtp, port},
+	};
 }
 
 function validateUploadRelaySecret(value: string): void {
@@ -456,6 +530,17 @@ function assertBoolean(value: unknown, envName: string): asserts value is boolea
 function assertIntegerInRange(value: unknown, envName: string, min: number, max: number): asserts value is number {
 	if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
 		throw new Error(`${envName} must be an integer between ${min} and ${max}`);
+	}
+}
+
+function validateApiMetricsPort(config: MasterConfig): void {
+	const metricsPort = config.services.api.metrics_port;
+	if (metricsPort === undefined) {
+		return;
+	}
+	assertIntegerInRange(metricsPort, 'FLUXER_API_METRICS_PORT', 1, 65_535);
+	if (metricsPort === config.services.api.port) {
+		throw new Error('FLUXER_API_METRICS_PORT must differ from FLUXER_API_PORT');
 	}
 }
 
@@ -532,7 +617,11 @@ function validateApiWorkerConfig(config: MasterConfig): void {
 		assertOneOf(worker.mode, ['all_lanes', 'single_lane', 'single_task'], 'FLUXER_API_WORKER_MODE');
 	}
 	if (worker.lane !== undefined) {
-		assertOneOf(worker.lane, ['realtime', 'unfurl', 'lifecycle', 'batch', 'crosspost'], 'FLUXER_API_WORKER_LANE');
+		assertOneOf(
+			worker.lane,
+			['realtime', 'unfurl', 'lifecycle', 'batch', 'crosspost', 'email'],
+			'FLUXER_API_WORKER_LANE',
+		);
 	}
 	if (worker.mode === 'single_task') {
 		requireString(worker.task, 'FLUXER_API_WORKER_TASK');
@@ -545,6 +634,61 @@ function validateReportRetentionConfig(config: MasterConfig): void {
 	assertBoolean(retention.dry_run, 'FLUXER_REPORT_RETENTION_DRY_RUN');
 }
 
+function validateStorageConfig(config: MasterConfig): void {
+	const storage = config.storage;
+	assertOneOf(storage.backend, STORAGE_BACKEND_NAMES, 'FLUXER_STORAGE_BACKEND');
+	assertBoolean(storage.read_only, 'FLUXER_STORAGE_READ_ONLY');
+	if (storage.backend === 's3') {
+		requireString(config.s3?.access_key_id, 'FLUXER_S3_ACCESS_KEY_ID');
+		requireString(config.s3?.secret_access_key, 'FLUXER_S3_SECRET_ACCESS_KEY');
+		validateDualStoreConfig(config);
+		return;
+	}
+	requireString(storage.root, 'FLUXER_STORAGE_ROOT');
+	if (!path.isAbsolute(storage.root)) {
+		throw new Error('FLUXER_STORAGE_ROOT must be an absolute path');
+	}
+	parseUploadsTtlMs(storage.uploads_ttl);
+}
+
+function validateDualStoreConfig(config: MasterConfig): void {
+	const s3 = config.s3;
+	if (!s3) return;
+	assertBoolean(s3.dual_store_enabled, 'FLUXER_S3_DUAL_STORE_ENABLED');
+	assertBoolean(s3.fallback_reads_enabled, 'FLUXER_S3_FALLBACK_READS_ENABLED');
+	requireString(s3.store_id, 'FLUXER_S3_STORE_ID');
+	if (!s3.dual_store_enabled) return;
+	const fallback = s3.fallback;
+	if (!fallback) {
+		throw new Error('FLUXER_S3_DUAL_STORE_ENABLED needs FLUXER_S3_FALLBACK_* settings');
+	}
+	requireString(fallback.store_id, 'FLUXER_S3_FALLBACK_STORE_ID');
+	requireString(fallback.endpoint, 'FLUXER_S3_FALLBACK_ENDPOINT');
+	requireString(fallback.region, 'FLUXER_S3_FALLBACK_REGION');
+	requireString(fallback.access_key_id, 'FLUXER_S3_FALLBACK_ACCESS_KEY_ID');
+	requireString(fallback.secret_access_key, 'FLUXER_S3_FALLBACK_SECRET_ACCESS_KEY');
+	requireString(fallback.bucket_map, 'FLUXER_S3_FALLBACK_BUCKET_MAP');
+	if (fallback.store_id === s3.store_id) {
+		throw new Error('FLUXER_S3_FALLBACK_STORE_ID must differ from FLUXER_S3_STORE_ID');
+	}
+}
+
+function validateKVConfig(config: MasterConfig): void {
+	assertOneOf(config.internal.kv_mode, KV_MODE_NAMES, 'FLUXER_KV_MODE');
+	const pool = config.internal.kv_postgres;
+	if (pool?.max_connections !== undefined) {
+		assertIntegerInRange(pool.max_connections, 'FLUXER_KV_POSTGRES_MAX_CONNECTIONS', 1, 1000);
+	}
+	if (pool?.max_bytes !== undefined) {
+		assertIntegerInRange(pool.max_bytes, 'FLUXER_KV_POSTGRES_MAX_BYTES', 1, Number.MAX_SAFE_INTEGER);
+	}
+	if (config.internal.kv_mode === 'postgres' && config.database.backend !== 'postgres') {
+		throw new Error(
+			'FLUXER_KV_MODE=postgres keeps key-value data in the main Postgres database, so FLUXER_DATABASE_BACKEND must be postgres',
+		);
+	}
+}
+
 function validateStorageChangeFeedConfig(config: MasterConfig): void {
 	const feed = config.services.api?.storage_change_feed;
 	if (!feed?.enabled) {
@@ -554,6 +698,28 @@ function validateStorageChangeFeedConfig(config: MasterConfig): void {
 		throw new Error(
 			'FLUXER_API_STORAGE_CHANGE_FEED_STREAM must be letters, digits, underscores or hyphens when the storage change feed is enabled',
 		);
+	}
+}
+
+function validateCassandraWriteCaptureConfig(config: MasterConfig): void {
+	const capture = config.services.api?.cassandra_write_capture;
+	if (capture?.mode === undefined) {
+		return;
+	}
+	assertOneOf(capture.mode, ['off', 'behind'], 'FLUXER_CASSANDRA_CAPTURE_MODE');
+	if (capture.mode === 'off') {
+		return;
+	}
+	if (config.database.backend !== 'cassandra') {
+		throw new Error('FLUXER_CASSANDRA_CAPTURE_MODE needs FLUXER_DATABASE_BACKEND=cassandra');
+	}
+	if (!capture.nats_url) {
+		throw new Error(
+			`FLUXER_CASSANDRA_CAPTURE_NATS_URL is required when FLUXER_CASSANDRA_CAPTURE_MODE is ${capture.mode}`,
+		);
+	}
+	if (capture.stream !== undefined && !/^[A-Za-z0-9_-]+$/u.test(capture.stream)) {
+		throw new Error('FLUXER_CASSANDRA_CAPTURE_STREAM must be letters, digits, underscores or hyphens');
 	}
 }
 
@@ -728,7 +894,6 @@ function normalizeConfig(config: MasterConfig): MasterConfig {
 	assertOneOf(config.env, ['development', 'production', 'test'], 'FLUXER_ENV');
 	assertOneOf(config.domain.public_scheme, ['http', 'https'], 'FLUXER_PUBLIC_SCHEME');
 	assertOneOf(config.database.backend, ['postgres', 'cassandra'], 'FLUXER_DATABASE_BACKEND');
-	assertOneOf(config.internal.kv_mode, ['standalone', 'cluster'], 'FLUXER_KV_MODE');
 	assertOneOf(config.integrations.email.provider, ['smtp', 'none'], 'FLUXER_EMAIL_PROVIDER');
 	if (config.integrations.email.delivery !== undefined) {
 		assertOneOf(config.integrations.email.delivery, ['off', 'smtp'], 'FLUXER_EMAIL_DELIVERY');
@@ -742,16 +907,21 @@ function normalizeConfig(config: MasterConfig): MasterConfig {
 		assertOneOf(config.instance.account_identity, ACCOUNT_IDENTITY_MODE_NAMES, 'FLUXER_ACCOUNT_IDENTITY');
 	}
 	validatePostgresConfig(config);
+	validateKVConfig(config);
+	validateStorageConfig(config);
 	validateApiWorkerConfig(config);
 	validateStorageChangeFeedConfig(config);
+	validateCassandraWriteCaptureConfig(config);
 	validateReportRetentionConfig(config);
 	validateCachePurgeConfig(config);
 	validateStoreBillingConfig(config);
 	validateSingleEmail(config.integrations.email.reply_to_email, 'FLUXER_EMAIL_REPLY_TO_EMAIL');
 	validateSingleEmail(config.integrations.email.support_alert_email ?? '', 'FLUXER_EMAIL_SUPPORT_ALERT_EMAIL');
 	normalizeEmailFallbackConfig(config);
+	normalizeEmailOutboxConfig(config);
 	normalizeAppOriginAliases(config);
 	normalizeAgePolicyConfig(config);
+	validateApiMetricsPort(config);
 	assertIntegerInRange(config.services.api.max_inflight_requests, 'FLUXER_API_MAX_INFLIGHT_REQUESTS', 1, 100_000);
 	assertIntegerInRange(
 		config.services.api.max_concurrent_form_uploads,
@@ -776,8 +946,6 @@ function normalizeConfig(config: MasterConfig): MasterConfig {
 	requireString(config.auth.connection_initiation_secret, 'FLUXER_CONNECTION_INITIATION_SECRET');
 	applyProfilePseudonymSecret(config);
 	validateVapidConfig(config);
-	requireString(config.s3?.access_key_id, 'FLUXER_S3_ACCESS_KEY_ID');
-	requireString(config.s3?.secret_access_key, 'FLUXER_S3_SECRET_ACCESS_KEY');
 	requireString(config.services.media_proxy.secret_key, 'FLUXER_MEDIA_PROXY_SECRET_KEY');
 	validateUploadRelaySecret(config.services.media_proxy.upload_relay.secret_base64);
 	validateAttachmentUrlSecrets(config.services.media_proxy.attachment_urls.secrets_base64);
@@ -835,7 +1003,14 @@ function applyPublicPort(config: MasterConfig, endpoints: DerivedEndpoints): Mas
 			public_origin: buildUrl(config.domain.public_scheme, base_domain, public_port),
 		},
 		endpoints: normalizedEndpoints,
-		s3: config.s3 && {...config.s3, presigned_url_base: normalizeOptional(config.s3.presigned_url_base)},
+		s3: config.s3 && {
+			...config.s3,
+			presigned_url_base: normalizeOptional(config.s3.presigned_url_base),
+			fallback: config.s3.fallback && {
+				...config.s3.fallback,
+				presigned_url_base: normalizeOptional(config.s3.fallback.presigned_url_base),
+			},
+		},
 		services: {
 			...config.services,
 			media_proxy: {

@@ -30,6 +30,7 @@ import {
 import {OperatorPassRepository} from '@app/api/operator_pass/OperatorPassRepository';
 import {stripeInvoice} from '@app/api/stripe/tests/BillingEmailTestUtils';
 import {type ApiTestHarness, createApiTestHarness} from '@app/api/test/ApiTestHarness';
+import {NoopLogger} from '@app/api/test/mocks/NoopLogger';
 import {NoopWorkerService} from '@app/api/test/NoopWorkerService';
 import {createBuilder} from '@app/api/test/TestRequestBuilder';
 import {runOperatorPassFulfilmentSweep} from '@app/api/worker/tasks/OperatorPassFulfilmentSweep';
@@ -42,31 +43,21 @@ import {PDFDocument} from 'pdf-lib';
 import type Stripe from 'stripe';
 import {afterAll, beforeAll, expect, test, vi} from 'vitest';
 
-const {loggerError} = vi.hoisted(() => ({loggerError: vi.fn()}));
+const loggerError = vi.spyOn(NoopLogger.prototype, 'error');
 
-vi.mock('@app/api/Logger', async (importOriginal) => {
-	const actual = await importOriginal<typeof import('@app/api/Logger')>();
-	return {
-		...actual,
-		Logger: new Proxy(actual.Logger, {
-			get: (target, prop) => (prop === 'error' ? loggerError : Reflect.get(target, prop)),
-		}),
-	};
+afterAll(() => {
+	loggerError.mockRestore();
 });
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 let harness: ApiTestHarness;
-let priceRisesAt: Date | null;
 
 beforeAll(async () => {
 	harness = await createApiTestHarness();
-	priceRisesAt = Config.operatorPass.priceRisesAt;
-	Config.operatorPass.priceRisesAt = new Date(Date.now() + 30 * DAY_MS);
 });
 
 afterAll(async () => {
-	Config.operatorPass.priceRisesAt = priceRisesAt;
 	await harness.shutdown();
 });
 
@@ -716,7 +707,7 @@ test('the welcome email waits for the certificate file instead of going out with
 	});
 });
 
-test('the fulfilment sweep lists Stripe sessions only when a pending purchase is waiting, from its creation time', async () => {
+test('the fulfilment sweep lists Stripe sessions only when a pending purchase is waiting, over the session lookback window', async () => {
 	const {repository, fulfilment, session} = await startPurchase(['Ada Lovelace'], 1);
 	await fulfilment.handleCheckoutSessionCompleted(session);
 	const pending = (await repository.findPurchase(session.id))!;
@@ -747,7 +738,9 @@ test('the fulfilment sweep lists Stripe sessions only when a pending purchase is
 
 	expect(await sweep(31 * 60 * 1000)).toEqual({ran: true, checked: 0, failed: 0});
 	expect(listCompletedSessionIds).toHaveBeenCalledTimes(1);
-	expect(listCompletedSessionIds.mock.calls[0][0]).toEqual(new Date(pending.created_at.getTime() - 10 * 60 * 1000));
+	expect(listCompletedSessionIds.mock.calls[0][0]).toEqual(
+		new Date(pending.created_at.getTime() + 31 * 60 * 1000 - 25 * 60 * 60 * 1000 - 10 * 60 * 1000),
+	);
 	expect(retrieveSession).not.toHaveBeenCalled();
 });
 

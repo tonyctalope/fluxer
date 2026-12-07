@@ -56,6 +56,7 @@ import {
 	StickerAnimationOptions,
 	ThemeTypes,
 	TimeFormatTypes,
+	TimestampFormatTypes,
 } from '@fluxer/constants/src/UserConstants';
 import {
 	createEmptySyncedPreferences,
@@ -80,7 +81,43 @@ export interface UserSettingsAccountTransitionCheckpoint {
 	readonly recentlyAckedSyncedPreferenceFields: ReadonlyArray<readonly [SyncedPreferencesField, number]>;
 	readonly syncConsecutive429s: number;
 	readonly hadPendingFlush: boolean;
+	readonly accountSettings: AccountScopedSettings;
 }
+
+type SyncedPreferenceValue = NonNullable<SyncedPreferences[SyncedPreferencesField]>;
+type SyncedPreferenceMerge = (local: SyncedPreferenceValue, incoming: SyncedPreferenceValue) => SyncedPreferenceValue;
+interface SyncedPreferenceMergerSet {
+	readonly rebaseUnsaved?: SyncedPreferenceMerge;
+	readonly mergeSettled?: SyncedPreferenceMerge;
+}
+
+interface AccountScopedSettings {
+	readonly flags: number;
+	readonly status: StatusType;
+	readonly statusResetsAt: string | null;
+	readonly statusResetsTo: string | null;
+	readonly customStatus: CustomStatus | null;
+	readonly guildFolders: ReadonlyArray<GuildFolder>;
+	readonly restrictedGuilds: ReadonlyArray<string>;
+	readonly botRestrictedGuilds: ReadonlyArray<string>;
+	readonly staffDmAccessUserIds: ReadonlyArray<string>;
+	readonly suppressUnprivilegedSelfMentionsBypassUserIds: ReadonlyArray<string>;
+	readonly trustedDomains: ReadonlyArray<string>;
+}
+
+const EMPTY_ACCOUNT_SCOPED_SETTINGS: AccountScopedSettings = {
+	flags: 0,
+	status: StatusTypes.ONLINE,
+	statusResetsAt: null,
+	statusResetsTo: null,
+	customStatus: null,
+	guildFolders: [],
+	restrictedGuilds: [],
+	botRestrictedGuilds: [],
+	staffDmAccessUserIds: [],
+	suppressUnprivilegedSelfMentionsBypassUserIds: [],
+	trustedDomains: [],
+};
 
 function restoreSettingValue<K extends keyof UserSettings>(target: UserSettings, source: UserSettings, key: K): void {
 	target[key] = source[key];
@@ -102,7 +139,9 @@ export interface UserSettings {
 	statusResetsTo: string | null;
 	theme: string;
 	timeFormat: number;
+	timestampFormat: number;
 	locale: string;
+	regionalFormat: string | null;
 	restrictedGuilds: Array<string>;
 	botRestrictedGuilds: Array<string>;
 	defaultGuildsRestricted: boolean;
@@ -169,15 +208,27 @@ function writeDirtySyncedPreferenceFields(fields: ReadonlySet<SyncedPreferencesF
 	}
 }
 
-function readPersistedSyncedPreferences(key: string): SyncedPreferences {
+function decodePersistedSyncedPreferences(key: string, raw: string): SyncedPreferences {
 	try {
-		const raw = AppStorage.getItem(key);
-		if (raw == null || raw === '') return createEmptySyncedPreferences();
+		if (raw === '') return createEmptySyncedPreferences();
 		return decodeSyncedPreferencesLenient(raw);
 	} catch (error) {
 		logger.warn(`Failed to read persisted synced preferences (${key}):`, error);
 		return createEmptySyncedPreferences();
 	}
+}
+
+function readPersistedSyncedPreferencesRaw(key: string): string {
+	try {
+		return AppStorage.getItem(key) ?? '';
+	} catch (error) {
+		logger.warn(`Failed to read persisted synced preferences (${key}):`, error);
+		return '';
+	}
+}
+
+function readPersistedSyncedPreferences(key: string): SyncedPreferences {
+	return decodePersistedSyncedPreferences(key, readPersistedSyncedPreferencesRaw(key));
 }
 
 function writePersistedSyncedPreferences(key: string, preferences: SyncedPreferences): void {
@@ -302,7 +353,9 @@ class UserSettingsState {
 	statusResetsTo: string | null = null;
 	theme: string = ThemeTypes.DARK;
 	timeFormat: number = TimeFormatTypes.AUTO;
+	timestampFormat: number = TimestampFormatTypes.AUTO;
 	locale: string = 'en-US';
+	regionalFormat: string | null = null;
 	restrictedGuilds: Array<string> = [];
 	botRestrictedGuilds: Array<string> = [];
 	defaultGuildsRestricted: boolean = false;
@@ -356,6 +409,8 @@ class UserSettingsState {
 	private recentlyAckedSyncedPreferenceFields: Map<SyncedPreferencesField, number> = readPersistedRecentAck();
 	private accountEpoch = 0;
 	private syncFlushGeneration = 0;
+	private observedLocalSyncedPreferencesRaw: string | null = null;
+	private syncedPreferenceMergers = new Map<SyncedPreferencesField, SyncedPreferenceMergerSet>();
 
 	constructor() {
 		makeAutoObservable<
@@ -373,6 +428,8 @@ class UserSettingsState {
 			| 'inFlightSyncedPreferences'
 			| 'recentlyAckedSyncedPreferenceFields'
 			| 'syncFlushGeneration'
+			| 'observedLocalSyncedPreferencesRaw'
+			| 'syncedPreferenceMergers'
 		>(
 			this,
 			{
@@ -389,6 +446,8 @@ class UserSettingsState {
 				inFlightSyncedPreferences: false,
 				recentlyAckedSyncedPreferenceFields: false,
 				syncFlushGeneration: false,
+				observedLocalSyncedPreferencesRaw: false,
+				syncedPreferenceMergers: false,
 			},
 			{autoBind: true},
 		);
@@ -398,9 +457,17 @@ class UserSettingsState {
 	private installSyncedPreferencesTabSync(): void {
 		try {
 			AppStorage.subscribe(
-				() => {
+				(event) => {
 					try {
-						const incoming = readPersistedSyncedPreferences(SYNCED_PREFERENCES_LOCAL_KEY);
+						if (event.key === null) {
+							this.dirtySyncedPreferenceFields = readDirtySyncedPreferenceFields();
+						}
+						const raw = readPersistedSyncedPreferencesRaw(SYNCED_PREFERENCES_LOCAL_KEY);
+						if (raw === this.observedLocalSyncedPreferencesRaw) {
+							return;
+						}
+						this.observedLocalSyncedPreferencesRaw = raw;
+						const incoming = decodePersistedSyncedPreferences(SYNCED_PREFERENCES_LOCAL_KEY, raw);
 						runInAction(() => this.mergeIncomingSyncedPreferences(incoming));
 					} catch (error) {
 						logger.warn('Failed to apply external synced preferences change:', error);
@@ -415,6 +482,7 @@ class UserSettingsState {
 
 	private persistLocalSyncedPreferences(): void {
 		writePersistedSyncedPreferences(SYNCED_PREFERENCES_LOCAL_KEY, this.syncedPreferences);
+		this.observedLocalSyncedPreferencesRaw = readPersistedSyncedPreferencesRaw(SYNCED_PREFERENCES_LOCAL_KEY);
 	}
 
 	private persistWireSyncedPreferences(): void {
@@ -476,7 +544,7 @@ class UserSettingsState {
 
 	isPrivacySetupPending(): boolean {
 		return (
-			this.hydrated &&
+			!this.awaitingAccountSettings &&
 			this.privacySetupVersion !== null &&
 			this.privacySetupVersion < PRIVACY_SETUP_VERSION &&
 			!RuntimeConfig.directMessagesDisabled
@@ -522,7 +590,34 @@ class UserSettingsState {
 				this.syncFlushInFlight ||
 				this.syncFlushPendingPromise !== null ||
 				this.syncFlushPendingResolvers.length > 0,
+			accountSettings: {
+				flags: this.flags,
+				status: this.status,
+				statusResetsAt: this.statusResetsAt,
+				statusResetsTo: this.statusResetsTo,
+				customStatus: this.customStatus,
+				guildFolders: this.guildFolders,
+				restrictedGuilds: this.restrictedGuilds,
+				botRestrictedGuilds: this.botRestrictedGuilds,
+				staffDmAccessUserIds: this.staffDmAccessUserIds,
+				suppressUnprivilegedSelfMentionsBypassUserIds: this.suppressUnprivilegedSelfMentionsBypassUserIds,
+				trustedDomains: this.trustedDomains,
+			},
 		};
+	}
+
+	private applyAccountScopedSettings(settings: AccountScopedSettings): void {
+		this.flags = settings.flags;
+		this.status = settings.status;
+		this.statusResetsAt = settings.statusResetsAt;
+		this.statusResetsTo = settings.statusResetsTo;
+		this.customStatus = settings.customStatus;
+		this.guildFolders = [...settings.guildFolders];
+		this.restrictedGuilds = [...settings.restrictedGuilds];
+		this.botRestrictedGuilds = [...settings.botRestrictedGuilds];
+		this.staffDmAccessUserIds = [...settings.staffDmAccessUserIds];
+		this.suppressUnprivilegedSelfMentionsBypassUserIds = [...settings.suppressUnprivilegedSelfMentionsBypassUserIds];
+		this.trustedDomains = [...settings.trustedDomains];
 	}
 
 	async restoreAccountTransitionCheckpoint(checkpoint: UserSettingsAccountTransitionCheckpoint): Promise<void> {
@@ -535,6 +630,7 @@ class UserSettingsState {
 			this.accountEpoch = Math.max(this.accountEpoch, checkpoint.accountEpoch);
 			this.hydrated = checkpoint.hydrated;
 			this.awaitingAccountSettings = false;
+			this.applyAccountScopedSettings(checkpoint.accountSettings);
 			this.syncedPreferences = cloneSyncedPreferences(checkpoint.syncedPreferences);
 			this.wireSyncedPreferences = cloneSyncedPreferences(checkpoint.wireSyncedPreferences);
 			this.wireSyncedPreferencesBase = checkpoint.wireSyncedPreferencesBase;
@@ -574,12 +670,13 @@ class UserSettingsState {
 			...changedSyncedPreferenceFields(this.syncedPreferences, this.wireSyncedPreferences),
 		]);
 		if (unsyncedFields.size > 0) {
-			logger.info(`Clearing ${unsyncedFields.size} unsynced synced preference field(s) left by the previous account`);
+			logger.debug(`Clearing ${unsyncedFields.size} unsynced synced preference field(s) left by the previous account`);
 		}
 		this.accountEpoch += 1;
 		this.syncFlushGeneration += 1;
 		this.hydrated = false;
 		this.awaitingAccountSettings = true;
+		this.applyAccountScopedSettings(EMPTY_ACCOUNT_SCOPED_SETTINGS);
 		this.syncedPreferences = createEmptySyncedPreferences();
 		this.wireSyncedPreferences = createEmptySyncedPreferences();
 		this.wireSyncedPreferencesBase = null;
@@ -591,6 +688,7 @@ class UserSettingsState {
 		writePersistedRecentAck(this.recentlyAckedSyncedPreferenceFields);
 		AppStorage.removeItem(SYNCED_PREFERENCES_LOCAL_KEY);
 		AppStorage.removeItem(SYNCED_PREFERENCES_WIRE_KEY);
+		this.observedLocalSyncedPreferencesRaw = null;
 		if (this.syncFlushTimer != null && this.syncFlushTimer !== 'microtask') {
 			clearTimeout(this.syncFlushTimer);
 		}
@@ -604,11 +702,6 @@ class UserSettingsState {
 		for (const resolver of resolvers) {
 			resolver.resolve();
 		}
-	}
-
-	setStatus(status: StatusType): void {
-		this.status = status;
-		LocalPresence.updatePresence();
 	}
 
 	handleGatewayReady(userSettings: unknown): void {
@@ -644,11 +737,15 @@ class UserSettingsState {
 			AccountTheme.updateServerTheme(camelCaseSettings.theme);
 		}
 		this.timeFormat = camelCaseSettings.timeFormat;
+		this.timestampFormat = camelCaseSettings.timestampFormat ?? TimestampFormatTypes.AUTO;
+		this.regionalFormat = camelCaseSettings.regionalFormat ?? null;
 		const localeToLoad = camelCaseSettings.locale ?? this.locale;
 		const normalizedLocale = applyLocaleChange(localeToLoad);
 		this.locale = normalizedLocale;
-		this.restrictedGuilds = [...camelCaseSettings.restrictedGuilds];
-		this.botRestrictedGuilds = [...camelCaseSettings.botRestrictedGuilds];
+		if (!isEqual(this.restrictedGuilds, camelCaseSettings.restrictedGuilds))
+			this.restrictedGuilds = [...camelCaseSettings.restrictedGuilds];
+		if (!isEqual(this.botRestrictedGuilds, camelCaseSettings.botRestrictedGuilds))
+			this.botRestrictedGuilds = [...camelCaseSettings.botRestrictedGuilds];
 		this.defaultGuildsRestricted = camelCaseSettings.defaultGuildsRestricted;
 		this.botDefaultGuildsRestricted = camelCaseSettings.botDefaultGuildsRestricted;
 		this.inlineAttachmentMedia = camelCaseSettings.inlineAttachmentMedia;
@@ -673,17 +770,19 @@ class UserSettingsState {
 			this.defaultShareVoiceActivity = camelCaseSettings.defaultShareVoiceActivity;
 		}
 		this.privacySetupVersion = camelCaseSettings.privacySetupVersion ?? null;
-		this.guildFolders = camelCaseSettings.guildFolders.map((folder) => ({
+		const guildFolders = camelCaseSettings.guildFolders.map((folder) => ({
 			...folder,
 			flags: folder.flags ?? 0,
 			icon: folder.icon ?? DEFAULT_GUILD_FOLDER_ICON,
 			guildIds: [...folder.guildIds],
 		}));
+		if (!isEqual(this.guildFolders, guildFolders)) this.guildFolders = guildFolders;
 		const newCustomStatus = normalizeCustomStatus(camelCaseSettings.customStatus ?? null);
-		this.customStatus = newCustomStatus ? {...newCustomStatus} : null;
+		if (!isEqual(this.customStatus, newCustomStatus)) this.customStatus = newCustomStatus;
 		this.afkTimeout = camelCaseSettings.afkTimeout;
 		if (camelCaseSettings.trustedDomains !== undefined) {
-			this.trustedDomains = [...camelCaseSettings.trustedDomains];
+			if (!isEqual(this.trustedDomains, camelCaseSettings.trustedDomains))
+				this.trustedDomains = [...camelCaseSettings.trustedDomains];
 		}
 		if (camelCaseSettings.defaultHideMutedChannels !== undefined) {
 			this.defaultHideMutedChannels = camelCaseSettings.defaultHideMutedChannels;
@@ -746,7 +845,9 @@ class UserSettingsState {
 			statusResetsTo: this.statusResetsTo,
 			theme: this.theme,
 			timeFormat: this.timeFormat,
+			timestampFormat: this.timestampFormat,
 			locale: this.locale,
+			regionalFormat: this.regionalFormat,
 			restrictedGuilds: [...this.restrictedGuilds],
 			botRestrictedGuilds: [...this.botRestrictedGuilds],
 			defaultGuildsRestricted: this.defaultGuildsRestricted,
@@ -837,6 +938,59 @@ class UserSettingsState {
 		return this.scheduleSyncedPreferencesFlush();
 	}
 
+	setSubPreferenceMergers<F extends SyncedPreferencesField>(
+		field: F,
+		mergers: {
+			readonly rebaseUnsaved?: (
+				local: NonNullable<SyncedPreferences[F]>,
+				incoming: NonNullable<SyncedPreferences[F]>,
+			) => NonNullable<SyncedPreferences[F]>;
+			readonly mergeSettled?: (
+				local: NonNullable<SyncedPreferences[F]>,
+				incoming: NonNullable<SyncedPreferences[F]>,
+			) => NonNullable<SyncedPreferences[F]>;
+		},
+	): void {
+		this.syncedPreferenceMergers.set(field, mergers as unknown as SyncedPreferenceMergerSet);
+	}
+
+	private rebaseProtectedSyncedPreferences(
+		merged: SyncedPreferences,
+		incoming: SyncedPreferences,
+		protectedFields: ReadonlySet<SyncedPreferencesField>,
+	): SyncedPreferences {
+		let rebased = merged;
+		for (const [field, {rebaseUnsaved}] of this.syncedPreferenceMergers) {
+			if (!rebaseUnsaved || !protectedFields.has(field)) continue;
+			const local = merged[field];
+			const remote = incoming[field];
+			if (local == null || remote == null) continue;
+			try {
+				rebased = {...rebased, [field]: rebaseUnsaved(local, remote)};
+			} catch (error) {
+				logger.error(`Failed to rebase unsaved synced preference field ${field}:`, error);
+			}
+		}
+		return rebased;
+	}
+
+	private mergeSettledSyncedPreference(
+		field: SyncedPreferencesField,
+		local: SyncedPreferences,
+		incoming: SyncedPreferences,
+	): SyncedPreferences | null {
+		const mergeSettled = this.syncedPreferenceMergers.get(field)?.mergeSettled;
+		const localValue = local[field];
+		const incomingValue = incoming[field];
+		if (!mergeSettled || localValue == null || incomingValue == null) return null;
+		try {
+			return {...incoming, [field]: mergeSettled(localValue, incomingValue)};
+		} catch (error) {
+			logger.error(`Failed to merge saved synced preference field ${field}:`, error);
+			return null;
+		}
+	}
+
 	private markSyncedPreferenceFieldDirty(field: SyncedPreferencesField): void {
 		this.dirtySyncedPreferenceFields.add(field);
 		writeDirtySyncedPreferenceFields(this.dirtySyncedPreferenceFields);
@@ -887,7 +1041,7 @@ class UserSettingsState {
 			this.isRecentlyAckedSyncedPreferenceField(field),
 		);
 		const {
-			merged,
+			merged: engineMerged,
 			wire: nextWire,
 			dirtyFields,
 		} = mergeIncomingSyncedPreferencesWithEngine({
@@ -898,9 +1052,14 @@ class UserSettingsState {
 			recentlyAckedFields,
 			inFlight: this.inFlightSyncedPreferences,
 			syncInFlight: this.syncFlushInFlight,
+			mergeSettled: (field, local, incoming) => this.mergeSettledSyncedPreference(field, local, incoming),
 		});
+		const merged = this.rebaseProtectedSyncedPreferences(engineMerged, normalizedIncoming, protectedFields);
 		for (const field of dirtyFields) {
 			this.markSyncedPreferenceFieldDirty(field);
+		}
+		if (dirtyFields.length > 0 && this.hydrated && !this.syncFlushInFlight) {
+			void this.scheduleSyncedPreferencesFlush();
 		}
 		const wireChanged = !syncedPreferencesEqual(nextWire, this.wireSyncedPreferences);
 		const localChanged = !syncedPreferencesEqual(merged, this.syncedPreferences);

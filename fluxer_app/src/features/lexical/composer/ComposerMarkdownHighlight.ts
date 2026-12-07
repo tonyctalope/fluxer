@@ -6,10 +6,14 @@ import {
 	$snapSelectionOutOfBlockquoteMarker,
 	$splitComposerLines,
 	$syncComposerBlockquoteLines,
+	type ComposerLine,
 } from '@app/features/lexical/composer/ComposerBlockquote';
+import {hasOpenInlineCode} from '@app/features/lexical/composer/codeBlockIndent';
 import {$captureSelectionOffsets, $selectComposerRange} from '@app/features/lexical/composer/composerOffsets';
 import {
 	computeMarkdownHighlightSpans,
+	isCoveredByCode,
+	isInsideMarkdownCode,
 	MarkdownHl,
 	type MarkdownHlFormat,
 	type MarkdownSpan,
@@ -115,15 +119,46 @@ type Desired =
 
 type BuildableDesired = Exclude<Desired, {role: 'keep'}>;
 
+function $readParagraphSource(paragraph: ParagraphNode): {
+	lines: Array<ComposerLine>;
+	lineSources: Array<string>;
+	source: string;
+} {
+	const lines = $splitComposerLines(paragraph);
+	const lineSources = lines.map((line) => line.nodes.map($nodeWireText).join(''));
+	return {lines, lineSources, source: lineSources.join('\n')};
+}
+
+export function $isInsideMarkdownCode(node: LexicalNode, start: number, end: number, parserFlags?: number): boolean {
+	const paragraph = node.getTopLevelElement();
+	if (!(paragraph instanceof ParagraphNode)) {
+		return false;
+	}
+	const {lines, source} = $readParagraphSource(paragraph);
+	let offset = 0;
+	for (const line of lines) {
+		const lineStart = offset;
+		for (const lineNode of line.nodes) {
+			if (lineNode.is(node)) {
+				return (
+					hasOpenInlineCode(source.slice(lineStart, offset + start)) ||
+					isInsideMarkdownCode(source, offset + start, offset + end, parserFlags)
+				);
+			}
+			offset += $nodeWireText(lineNode).length;
+		}
+		offset += 1;
+	}
+	return false;
+}
+
 function $reconcileParagraph(
 	paragraph: ParagraphNode,
 	parserFlags?: number,
 	silentMessagePrefix = false,
 	maxWireLength?: number,
 ): void {
-	const lines = $splitComposerLines(paragraph);
-	const lineSources = lines.map((line) => line.nodes.map($nodeWireText).join(''));
-	const source = lineSources.join('\n');
+	const {lines, lineSources, source} = $readParagraphSource(paragraph);
 	const markdownSpans = computeMarkdownHighlightSpans(source, parserFlags);
 	const {markerEnds: quoteMarkerEnds, multiline} = findBlockquoteMarkers(
 		source,
@@ -176,15 +211,7 @@ function $reconcileLine(
 		const nodeText = $nodeWireText(node);
 		const nodeEnd = sourceOffset + nodeText.length;
 		if ($isComposerMentionNode(node) || $isComposerCustomEmojiNode(node) || $isComposerStandardEmojiNode(node)) {
-			const literal =
-				$isEscapedAtOffset(source, sourceOffset) ||
-				spans.some(
-					(span) =>
-						span.role === 'content' &&
-						(span.format & MarkdownHl.code) !== 0 &&
-						span.start <= sourceOffset &&
-						span.end >= nodeEnd,
-				);
+			const literal = $isEscapedAtOffset(source, sourceOffset) || isCoveredByCode(spans, sourceOffset, nodeEnd);
 			if (node.isLiteral() !== literal) {
 				node.setLiteral(literal);
 			}

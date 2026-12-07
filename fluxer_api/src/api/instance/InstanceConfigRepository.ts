@@ -4,6 +4,12 @@ import crypto from 'node:crypto';
 import {createUserID, type UserID} from '@app/api/BrandedTypes';
 import {Config} from '@app/api/Config';
 import type {APIConfig, BlueskyOAuthConfig, BlueskyOAuthKeyConfig} from '@app/api/config/APIConfig';
+import {
+	buildConnectionProviderIndex,
+	type ConnectionProviderIndex,
+	parseStoredConnectionProviders,
+	type StoredConnectionProvider,
+} from '@app/api/connection/ConnectionProviders';
 import type {StoredLimitConfig} from '@app/api/constants/LimitConfig';
 import {executeConditional, fetchMany, fetchOne, upsertOne} from '@app/api/database/CassandraQueryExecution';
 import {Db, type PreparedQuery} from '@app/api/database/CassandraTypes';
@@ -22,6 +28,7 @@ import {
 	setCachedAccountsConfig,
 	setCachedEmailDeliveryState,
 } from '@app/api/instance/AccountsConfigCache';
+import {setCachedProxyAttachmentsThroughApi} from '@app/api/instance/AttachmentAccessMode';
 import {getLegacyDateOfBirthCollectionDefault} from '@app/api/instance/DateOfBirthCollectionCache';
 import {
 	describeIncompleteSmtpConfig,
@@ -55,6 +62,7 @@ import {isSetupTokenEnforced} from '@app/api/instance/SetupToken';
 import {normalizeAllowedEmailDomains} from '@app/api/instance/SsoConfigValidation';
 import {Logger} from '@app/api/Logger';
 import {isStoredLimitConfig} from '@app/api/limits/LimitConfigValidation';
+import {setCachedStageChannelsConfig} from '@app/api/stage/StageChannelsGate';
 import {
 	getEffectiveBillingConfig,
 	isBillingActive,
@@ -164,6 +172,11 @@ import {
 	PushRelayConfigSchema,
 	toLegacyPushServiceDeliveryWire,
 } from '@fluxer/schema/src/domains/admin/PushRelaySchemas';
+import {
+	type StageChannelsConfig,
+	StageChannelsConfigSchema,
+	type StageChannelsConfigUpdateRequest,
+} from '@fluxer/schema/src/domains/admin/StageChannelsSchemas';
 import {type VoiceP2pConfig, VoiceP2pConfigSchema} from '@fluxer/schema/src/domains/admin/VoiceP2pSchemas';
 import {
 	type ExperimentDeliveryConfig,
@@ -195,9 +208,11 @@ const AUTH_CONFIG_KEY = 'auth_config';
 const ACCOUNTS_CONFIG_KEY = 'accounts_config';
 const GUILD_VISITS_CONFIG_KEY = 'guild_visits_config';
 const CHANNEL_THREADS_CONFIG_KEY = 'channel_threads_config';
+const STAGE_CHANNELS_CONFIG_KEY = 'stage_channels_config';
 const EXPERIMENT_DELIVERY_CONFIG_KEY = 'experiment_delivery_config';
 const REGISTRATION_CONFIG_KEY = 'registration_config';
 const REGISTRATION_URLS_KEY = 'registration_urls';
+const CONNECTION_PROVIDERS_KEY = 'connection_providers';
 const REGISTRATION_PENDING_APPROVALS_KEY = 'registration_pending_approvals';
 const APP_PUBLIC_CONFIG_KEY = 'app_public_config';
 const ADMIN_BOOTSTRAP_KEY = 'admin_bootstrapped';
@@ -216,6 +231,8 @@ export const INSTANCE_CONFIG_REFRESH_CHANNEL = 'instance-config-refresh';
 export const REGISTRATION_PENDING_APPROVAL_TRAIT = 'registration_pending_approval';
 export const REGISTRATION_REJECTED_TRAIT = 'registration_rejected';
 export const INSTANCE_CONFIG_WRITE_ATTEMPTS = 5;
+
+type InstanceServiceToggles = Omit<InstanceServices, 'connection_providers'>;
 
 export class InstanceConfigWriteConflictError extends ConflictError {
 	constructor(key: string) {
@@ -269,6 +286,7 @@ export interface InstanceBillingConfigPatch {
 	prices?: Record<string, InstanceBillingPriceSetPatch> | null;
 	country_currencies?: Record<string, string> | null;
 	legacy_prices?: Record<string, Array<string>> | null;
+	gift_max_quantity?: number | null;
 }
 
 export interface InstanceBillingAdminConfig {
@@ -290,6 +308,8 @@ export interface InstanceBillingAdminConfig {
 	prices: StoredBillingConfig['prices'];
 	country_currencies: StoredBillingConfig['country_currencies'];
 	legacy_prices: StoredBillingConfig['legacy_prices'];
+	gift_max_quantity: number | null;
+	effective_gift_max_quantity: number;
 	billing_active: boolean;
 	stripe_serviceable: boolean;
 	catalog_mode: BillingCatalogMode;
@@ -417,6 +437,7 @@ interface InstanceAttachmentDecayConfig {
 
 interface InstanceMediaConfig {
 	attachment_decay: InstanceAttachmentDecayConfig;
+	proxy_attachments_through_api?: boolean | undefined;
 }
 
 export interface InstanceAttachmentDecayEffectiveConfig {
@@ -435,6 +456,7 @@ interface InstanceMediaAdminConfig {
 	attachment_decay: InstanceAttachmentDecayConfig & {
 		effective: InstanceAttachmentDecayEffectiveConfig;
 	};
+	proxy_attachments_through_api: boolean;
 }
 
 export interface InstanceIntegrationsConfigPatch {
@@ -452,6 +474,7 @@ export interface InstanceIntegrationsConfigPatch {
 
 interface InstanceMediaConfigPatch {
 	attachment_decay?: Partial<InstanceAttachmentDecayConfig>;
+	proxy_attachments_through_api?: boolean;
 }
 
 export interface InstanceRegistrationUrl extends RegistrationUrlResponse {
@@ -583,6 +606,7 @@ type StoredConfigSection =
 	| 'auth'
 	| 'accounts'
 	| 'guild visits'
+	| 'stage channels'
 	| 'channel threads'
 	| 'experiment delivery'
 	| 'instance policy'
@@ -946,6 +970,10 @@ function parseStoredGuildVisitsConfig(raw: string | null): GuildVisitsConfig {
 	return parseStoredConfigOrDefault(GuildVisitsConfigSchema, raw, 'guild visits');
 }
 
+function parseStoredStageChannelsConfig(raw: string | null): StageChannelsConfig {
+	return parseStoredConfigOrDefault(StageChannelsConfigSchema, raw, 'stage channels');
+}
+
 const StoredChannelThreadsVersionSchema = z.object({config_version: z.number().int().min(0)});
 
 function parseStoredChannelThreadsConfig(raw: string | null): ChannelThreadsConfig {
@@ -1097,9 +1125,7 @@ function buildAppPublicConfig(config: z.infer<typeof StoredInstanceAppPublicSche
 				branding.upload_limit_message,
 				defaults.branding.upload_limit_message,
 			),
-			trusted_domains: Config.instance.selfHosted
-				? (branding.trusted_domains ?? defaults.branding.trusted_domains)
-				: defaults.branding.trusted_domains,
+			trusted_domains: branding.trusted_domains ?? defaults.branding.trusted_domains,
 		},
 		setup: {
 			configured: setup.configured ?? defaults.setup.configured,
@@ -1280,6 +1306,7 @@ function normalizeBillingPrices(
 			monthly: set.monthly ?? null,
 			yearly: set.yearly ?? null,
 			gift_1_month: set.gift_1_month ?? null,
+			gift_6_month: set.gift_6_month ?? null,
 			gift_1_year: set.gift_1_year ?? null,
 		},
 	]);
@@ -1318,6 +1345,7 @@ const StoredAttachmentDecaySchema = z
 	);
 const StoredInstanceMediaSchema = z.object({
 	attachment_decay: StoredAttachmentDecaySchema.prefault({}),
+	proxy_attachments_through_api: z.boolean().optional(),
 }) satisfies z.ZodType<InstanceMediaConfig>;
 
 function normalizeAttachmentDecayBounds(value: InstanceAttachmentDecayConfig): InstanceAttachmentDecayConfig {
@@ -1574,6 +1602,39 @@ function readStoredSsoBoolean(
 	return options?.invalidFallback ?? fallback;
 }
 
+type SsoEnvSeed = typeof Config.auth.sso;
+
+function ssoEnvRows(seed: SsoEnvSeed): Map<string, string> {
+	const rows = new Map<string, string>();
+	const put = (key: string, value: string | boolean | null) => {
+		if (value === null || value === '') return;
+		rows.set(key, typeof value === 'boolean' ? formatSsoBoolean(value) : value.trim());
+	};
+	put('sso_enabled', seed.enabled);
+	put('sso_enforced', seed.enforced);
+	put('sso_auto_provision', seed.autoProvision);
+	put('sso_issuer', seed.issuer);
+	put('sso_client_id', seed.clientId);
+	put('sso_client_secret', seed.clientSecret);
+	put('sso_scope', seed.scope);
+	put('sso_display_name', seed.displayName);
+	if (seed.allowedDomains.length > 0) rows.set('sso_allowed_domains', JSON.stringify(seed.allowedDomains));
+	return rows;
+}
+
+function withSsoEnvSeed(configs: ReadonlyMap<string, string>, seed: SsoEnvSeed): ReadonlyMap<string, string> {
+	const rows = ssoEnvRows(seed);
+	if (rows.size === 0) return configs;
+	const merged = new Map(configs);
+	for (const [key, value] of rows) {
+		if (!configs.has(key)) merged.set(key, value);
+	}
+	if (rows.has('sso_enabled') && !configs.has('sso_enabled') && !merged.has('sso_enforced')) {
+		merged.set('sso_enforced', 'false');
+	}
+	return merged;
+}
+
 function readStoredSsoFlags(configs: ReadonlyMap<string, string>, log = false): InstanceSsoFlags {
 	const enabled = readStoredSsoBoolean(configs, 'sso_enabled', false, {log});
 	return {
@@ -1705,6 +1766,7 @@ export class InstanceConfigRepository {
 	private effectiveBlueskyConfigSource: string | null = null;
 	private parsedCustomBadges: {raw: string | null; stored: StoredCustomBadges} | null = null;
 	private parsedCustomBadgeCatalog: {raw: string | null; stored: CustomBadgeCatalogState} | null = null;
+	private connectionProviderIndex: {raw: string | null; index: ConnectionProviderIndex} | null = null;
 
 	constructor(kvClient: IKVProvider | null = null) {
 		this.kvClient = kvClient;
@@ -1866,6 +1928,7 @@ export class InstanceConfigRepository {
 			parseStoredAccountsConfig(snapshot.get(ACCOUNTS_CONFIG_KEY) ?? null, snapshot.get(APP_PUBLIC_CONFIG_KEY) ?? null),
 		);
 		setCachedGuildVisitsConfig(parseStoredGuildVisitsConfig(snapshot.get(GUILD_VISITS_CONFIG_KEY) ?? null));
+		setCachedStageChannelsConfig(parseStoredStageChannelsConfig(snapshot.get(STAGE_CHANNELS_CONFIG_KEY) ?? null));
 		syncChannelThreadsConfig(snapshot.get(CHANNEL_THREADS_CONFIG_KEY) ?? null, parseStoredChannelThreadsConfig);
 		parseStoredExperimentDeliveryConfig(snapshot.get(EXPERIMENT_DELIVERY_CONFIG_KEY) ?? null);
 		parseStoredInstancePolicyConfig(snapshot.get(INSTANCE_POLICY_CONFIG_KEY) ?? null);
@@ -1896,7 +1959,13 @@ export class InstanceConfigRepository {
 		checkStoredConfig('integrations', () =>
 			parseStoredInstanceIntegrationsConfig(snapshot.get(INSTANCE_INTEGRATIONS_CONFIG_KEY) ?? null),
 		);
-		checkStoredConfig('media', () => parseStoredInstanceMediaConfig(snapshot.get(INSTANCE_MEDIA_CONFIG_KEY) ?? null));
+		setCachedProxyAttachmentsThroughApi(null);
+		checkStoredConfig('media', () =>
+			setCachedProxyAttachmentsThroughApi(
+				parseStoredInstanceMediaConfig(snapshot.get(INSTANCE_MEDIA_CONFIG_KEY) ?? null).proxy_attachments_through_api ??
+					null,
+			),
+		);
 		setStoredBillingConfig(parseStoredInstanceBillingConfig(snapshot.get(INSTANCE_BILLING_CONFIG_KEY) ?? null));
 		const appPublic = parseStoredAppPublicConfig(snapshot.get(APP_PUBLIC_CONFIG_KEY) ?? null);
 		setCachedConfiguredLegalUrls(appPublic.legal);
@@ -1930,10 +1999,12 @@ export class InstanceConfigRepository {
 
 	clearCacheForTesting(): void {
 		setCachedProductName(null);
+		setCachedProxyAttachmentsThroughApi(null);
 		setCachedAccountIdentity(null);
 		setCachedAccountsConfig(null);
 		setCachedEmailDeliveryState(null);
 		setCachedGuildVisitsConfig(null);
+		setCachedStageChannelsConfig(null);
 		syncChannelThreadsConfig(null, parseStoredChannelThreadsConfig);
 		const shutdown = this.shutdown();
 		this.configCache = this.createConfigCache(shutdown);
@@ -2478,6 +2549,24 @@ export class InstanceConfigRepository {
 		return config;
 	}
 
+	async getStageChannelsConfig(): Promise<StageChannelsConfig> {
+		const config = parseStoredStageChannelsConfig(await this.getConfig(STAGE_CHANNELS_CONFIG_KEY));
+		setCachedStageChannelsConfig(config);
+		return config;
+	}
+
+	async updateStageChannelsConfig(patch: StageChannelsConfigUpdateRequest): Promise<StageChannelsConfig> {
+		const config = await this.updateStoredConfig(STAGE_CHANNELS_CONFIG_KEY, (raw) =>
+			validateStoredConfig(
+				StageChannelsConfigSchema,
+				{...parseStoredStageChannelsConfig(raw), ...omitUndefined(patch)},
+				'stage channels',
+			),
+		);
+		setCachedStageChannelsConfig(config);
+		return config;
+	}
+
 	async ensureAccountsDefaults(): Promise<void> {
 		if (Config.inactivityDeletionThresholdDays !== undefined) {
 			Logger.warn(
@@ -2832,16 +2921,22 @@ export class InstanceConfigRepository {
 		return parseStoredInstanceMediaConfig(raw);
 	}
 
-	setInstanceMediaConfig(config: InstanceMediaConfigPatch): Promise<InstanceMediaConfig> {
-		return this.updateStoredConfig(INSTANCE_MEDIA_CONFIG_KEY, (raw) => {
+	async setInstanceMediaConfig(config: InstanceMediaConfigPatch): Promise<InstanceMediaConfig> {
+		const next = await this.updateStoredConfig(INSTANCE_MEDIA_CONFIG_KEY, (raw) => {
 			const current = parseStoredInstanceMediaConfig(raw);
+			const proxyAttachmentsThroughApi = config.proxy_attachments_through_api ?? current.proxy_attachments_through_api;
 			return decodeInstanceMediaConfig({
 				attachment_decay: {
 					...current.attachment_decay,
 					...(config.attachment_decay ?? {}),
 				},
+				...(proxyAttachmentsThroughApi === undefined
+					? {}
+					: {proxy_attachments_through_api: proxyAttachmentsThroughApi}),
 			});
 		});
+		setCachedProxyAttachmentsThroughApi(next.proxy_attachments_through_api ?? null);
+		return next;
 	}
 
 	async getEffectiveAttachmentDecayConfig(): Promise<InstanceAttachmentDecayEffectiveConfig> {
@@ -2863,6 +2958,7 @@ export class InstanceConfigRepository {
 				...media.attachment_decay,
 				effective: attachmentDecay,
 			},
+			proxy_attachments_through_api: media.proxy_attachments_through_api === true,
 		};
 	}
 
@@ -3093,6 +3189,7 @@ export class InstanceConfigRepository {
 				country_currencies:
 					patch.country_currencies === undefined ? current.country_currencies : patch.country_currencies,
 				legacy_prices: patch.legacy_prices === undefined ? current.legacy_prices : patch.legacy_prices,
+				gift_max_quantity: patch.gift_max_quantity === undefined ? current.gift_max_quantity : patch.gift_max_quantity,
 			});
 		});
 		setStoredBillingConfig(next);
@@ -3121,6 +3218,8 @@ export class InstanceConfigRepository {
 			prices: stored.prices,
 			country_currencies: stored.country_currencies,
 			legacy_prices: stored.legacy_prices,
+			gift_max_quantity: stored.gift_max_quantity,
+			effective_gift_max_quantity: effective.giftMaxQuantity,
 			billing_active: isBillingActive(effective),
 			stripe_serviceable: isStripeServiceable(effective),
 			catalog_mode: effective.catalogMode,
@@ -3168,7 +3267,29 @@ export class InstanceConfigRepository {
 		});
 	}
 
-	async getResolvedServicesConfig(): Promise<InstanceServices> {
+	async getConnectionProviderIndex(): Promise<ConnectionProviderIndex> {
+		if (!Config.instance.selfHosted) return new Map();
+		const raw = await this.getConfig(CONNECTION_PROVIDERS_KEY);
+		if (this.connectionProviderIndex?.raw !== raw || this.connectionProviderIndex === null) {
+			this.connectionProviderIndex = {
+				raw,
+				index: buildConnectionProviderIndex(parseStoredConnectionProviders(raw)),
+			};
+		}
+		return this.connectionProviderIndex.index;
+	}
+
+	async getConnectionProviders(): Promise<Array<StoredConnectionProvider>> {
+		return [...(await this.getConnectionProviderIndex()).values()].map(({provider}) => provider);
+	}
+
+	async setConnectionProviders(
+		next: (current: Array<StoredConnectionProvider>) => Array<StoredConnectionProvider>,
+	): Promise<void> {
+		await this.updateStoredConfig(CONNECTION_PROVIDERS_KEY, (raw) => next(parseStoredConnectionProviders(raw)));
+	}
+
+	async getResolvedServicesConfig(): Promise<InstanceServiceToggles> {
 		const [policy, gif, youtubeApiKey, bluesky] = await Promise.all([
 			this.getInstancePolicyConfig(),
 			this.getEffectiveGifConfig(),
@@ -3391,12 +3512,13 @@ export class InstanceConfigRepository {
 	}
 
 	async getSsoConfig(options?: {includeSecret?: boolean}): Promise<InstanceSsoConfig> {
-		return readStoredSsoConfig(await this.getAllConfigs(), options);
+		return readStoredSsoConfig(withSsoEnvSeed(await this.getAllConfigs(), Config.auth.sso), options);
 	}
 
 	async setSsoConfig(config: Partial<InstanceSsoConfig>): Promise<InstanceSsoConfig> {
 		const configs = await this.getAllConfigs();
-		const current = readStoredSsoConfig(configs, {includeSecret: true});
+		const fromEnv = ssoEnvRows(Config.auth.sso);
+		const current = readStoredSsoConfig(withSsoEnvSeed(configs, Config.auth.sso), {includeSecret: true});
 		const enabled = config.enabled ?? current.enabled;
 		const allowedEmailDomains =
 			config.allowedEmailDomains === undefined
@@ -3432,7 +3554,7 @@ export class InstanceConfigRepository {
 		const cache = this.configCache;
 		const results = await Promise.allSettled(
 			rows
-				.filter((row) => row.value !== undefined || !configs.has(row.key))
+				.filter((row) => row.value !== undefined || (!configs.has(row.key) && !fromEnv.has(row.key)))
 				.map((row) =>
 					this.compareAndSetStoredValue(cache, row.key, (raw) => ({value: nextSsoRowValue(row, raw), result: null})),
 				),

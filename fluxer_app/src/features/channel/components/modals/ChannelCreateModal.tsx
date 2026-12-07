@@ -3,6 +3,7 @@
 import * as Modal from '@app/features/app/components/dialogs/Modal';
 import {EXAMPLE_CHANNEL_NAME, EXAMPLE_URL} from '@app/features/app/config/I18nDisplayConstants';
 import {useFormSubmit} from '@app/features/app/hooks/useFormSubmit';
+import {ChannelIcon} from '@app/features/channel/components/ChannelIcon';
 import {ChannelCreateAccessStep} from '@app/features/channel/components/modals/ChannelCreateAccessStep';
 import styles from '@app/features/channel/components/modals/ChannelCreateModal.module.css';
 import {
@@ -13,7 +14,6 @@ import {
 	getChannelTypeOptions,
 	getDefaultValues,
 } from '@app/features/channel/utils/ChannelCreateModalUtils';
-import * as ChannelUtils from '@app/features/channel/utils/ChannelUtils';
 import {
 	CANCEL_DESCRIPTOR,
 	CREATE_CHANNEL_DESCRIPTOR,
@@ -28,12 +28,13 @@ import {Input} from '@app/features/ui/components/form/FormInput';
 import {Switch} from '@app/features/ui/components/form/FormSwitch';
 import {RadioGroup} from '@app/features/ui/radio_group/RadioGroup';
 import Users from '@app/features/user/state/Users';
+import StageChannels from '@app/features/voice/state/StageChannels';
 import {ChannelTypes, Permissions} from '@fluxer/constants/src/ChannelConstants';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {LockSimpleIcon} from '@phosphor-icons/react';
 import {observer} from 'mobx-react-lite';
-import {useState} from 'react';
+import {useRef, useState} from 'react';
 import {Controller, useForm} from 'react-hook-form';
 
 const CHANNEL_TYPE_DESCRIPTOR = msg({
@@ -82,35 +83,46 @@ export const ChannelCreateModal = observer(({guildId, parentId}: {guildId: strin
 	const channelType = Number(form.watch('type') || '0');
 	const canBePrivate = channelType !== ChannelTypes.GUILD_LINK;
 	const privateSelected = isPrivate && canBePrivate;
+	const createStartedRef = useRef(false);
 	const onSubmit = async (data: FormInputs) => {
 		if (privateSelected && step === 'details') {
 			setStep('access');
 			return;
 		}
+		if (createStartedRef.current) return;
+		createStartedRef.current = true;
 		const currentUserId = Users.currentUser?.id;
 		const members =
 			currentUserId && !access.some((entry) => entry.type === 1 && entry.id === currentUserId)
 				? [...access, {id: currentUserId, type: 1 as const}]
 				: access;
-		await createChannel(
-			guildId,
-			data,
-			parentId,
-			privateSelected ? buildPrivateChannelOverwrites(guildId, Number(data.type), members) : undefined,
-		);
+		try {
+			await createChannel(
+				guildId,
+				data,
+				parentId,
+				privateSelected ? buildPrivateChannelOverwrites(guildId, Number(data.type), members) : undefined,
+			);
+		} catch (error) {
+			createStartedRef.current = false;
+			throw error;
+		}
 	};
 	const {handleSubmit} = useFormSubmit({
 		form,
 		onSubmit,
 		defaultErrorField: 'name',
 	});
-	const typeIcon = ChannelUtils.getIcon(
-		{
-			type: channelType,
-			guildId,
-			permissionOverwrites: privateSelected ? {[guildId]: {deny: Permissions.VIEW_CHANNEL}} : undefined,
-		},
-		{className: styles.nameIcon},
+	const typeIcon = (
+		<ChannelIcon
+			channel={{
+				type: channelType,
+				guildId,
+				permissionOverwrites: privateSelected ? {[guildId]: {deny: Permissions.VIEW_CHANNEL}} : undefined,
+			}}
+			className={styles.nameIcon}
+			data-flx="channel.channel-create-modal.name-icon"
+		/>
 	);
 	const submitting = form.formState.isSubmitting;
 	return (
@@ -142,7 +154,10 @@ export const ChannelCreateModal = observer(({guildId, parentId}: {guildId: strin
 											aria-label={i18n._(CHANNEL_TYPE_SELECTION_DESCRIPTOR)}
 											value={Number(field.value)}
 											onChange={(value) => field.onChange(value.toString())}
-											options={getChannelTypeOptions(i18n, {forums: ThreadGuilds.isActive(guildId)})}
+											options={getChannelTypeOptions(i18n, {
+												forums: ThreadGuilds.isActive(guildId),
+												stages: StageChannels.isGuildEnabled(guildId),
+											})}
 											className={styles.typeGroup}
 											optionAlign="center"
 											renderContent={(option, checked) => (
@@ -151,7 +166,11 @@ export const ChannelCreateModal = observer(({guildId, parentId}: {guildId: strin
 														className={checked ? styles.typeIconSelected : styles.typeIcon}
 														data-flx="channel.channel-create-modal.type-icon"
 													>
-														{ChannelUtils.getIcon({type: option.value}, {className: styles.typeGlyph})}
+														<ChannelIcon
+															channel={{type: option.value}}
+															className={styles.typeGlyph}
+															data-flx="channel.channel-create-modal.type-glyph"
+														/>
 													</span>
 													<span className={styles.typeText} data-flx="channel.channel-create-modal.type-text">
 														<span className={styles.typeName} data-flx="channel.channel-create-modal.type-name">

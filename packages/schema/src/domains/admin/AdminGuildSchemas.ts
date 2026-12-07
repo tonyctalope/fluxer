@@ -5,13 +5,15 @@ import {
 	GuildOperations,
 	GuildOperationsDescriptions,
 } from '@fluxer/constants/src/GuildConstants';
+import {STAGE_LIMITS} from '@fluxer/constants/src/StageConstants';
 import {CustomBadgeIdsType} from '@fluxer/schema/src/domains/admin/AdminBadgeSchemas';
-import {CommunityRemovalBasis} from '@fluxer/schema/src/domains/admin/EnforcementSchemas';
+import {CommunityRemovalBasis, ModerationBasis} from '@fluxer/schema/src/domains/admin/EnforcementSchemas';
 import {GuildAuditLogListResponse} from '@fluxer/schema/src/domains/guild/GuildAuditLogSchemas';
 import {GuildBanCreateRequest} from '@fluxer/schema/src/domains/guild/GuildRequestSchemas';
 import {GuildFeatureSchema} from '@fluxer/schema/src/domains/guild/GuildResponseSchemas';
 import {AuditLogActionTypeSchema} from '@fluxer/schema/src/primitives/AuditLogValidators';
 import {VanityURLCodeType} from '@fluxer/schema/src/primitives/ChannelValidators';
+import {IsoTimestampStringType} from '@fluxer/schema/src/primitives/DateValidators';
 import {
 	ContentWarningLevelSchema,
 	DefaultMessageNotificationsSchema,
@@ -103,6 +105,25 @@ export const KickGuildMemberRequest = z.object({
 });
 
 export type KickGuildMemberRequest = z.infer<typeof KickGuildMemberRequest>;
+
+const GuildMemberProfileFieldEnum = createNamedStringLiteralUnion(
+	[
+		['nick', 'nick', 'Guild nickname'],
+		['avatar', 'avatar', 'Guild avatar image'],
+		['banner', 'banner', 'Guild banner image'],
+		['bio', 'bio', 'Guild biography text'],
+		['pronouns', 'pronouns', 'Guild pronouns'],
+	],
+	'Guild member profile field that can be cleared',
+);
+export type GuildMemberProfileField = z.infer<typeof GuildMemberProfileFieldEnum>;
+
+export const AdminGuildMemberClearFieldsRequest = z.object({
+	fields: z.array(GuildMemberProfileFieldEnum).min(1).max(10).describe('List of guild member profile fields to clear'),
+	basis: ModerationBasis,
+});
+
+export type AdminGuildMemberClearFieldsRequest = z.infer<typeof AdminGuildMemberClearFieldsRequest>;
 
 export const UnbanGuildMemberRequest = z.object({
 	guild_id: SnowflakeType,
@@ -196,6 +217,16 @@ export const UpdateGuildSettingsRequest = z.object({
 		'Bitmask of disabled guild operations',
 		'GuildOperations',
 	).optional(),
+	max_stage_video_channel_users: z
+		.number()
+		.int()
+		.min(0)
+		.max(STAGE_LIMITS.MAX_USER_LIMIT)
+		.nullable()
+		.optional()
+		.describe(
+			`Most participants a stage channel can have while speakers use video. Null goes back to the default of ${STAGE_LIMITS.DEFAULT_MAX_VIDEO_USERS}`,
+		),
 });
 
 export type UpdateGuildSettingsRequest = z.infer<typeof UpdateGuildSettingsRequest>;
@@ -276,6 +307,11 @@ export const UpdateGuildRequest = UpdateGuildSettingsRequest.omit({guild_id: tru
 	new_owner_id: TransferGuildOwnershipRequest.shape.new_owner_id.optional(),
 	add_features: UpdateGuildFeaturesRequest.shape.add_features.unwrap().optional(),
 	remove_features: UpdateGuildFeaturesRequest.shape.remove_features.unwrap().optional(),
+	planned_join_waves_until: IsoTimestampStringType.nullable()
+		.optional()
+		.describe(
+			'When PLANNED_JOIN_WAVES ends, as an ISO 8601 timestamp in the future. Null keeps it on with no end, and leaving it out keeps the current end. Only accepted while the guild has or gains PLANNED_JOIN_WAVES',
+		),
 	badge_ids: CustomBadgeIdsType.optional(),
 	fields: ClearGuildFieldsRequest.shape.fields.optional(),
 });
@@ -285,3 +321,25 @@ export type UpdateGuildRequest = z.infer<typeof UpdateGuildRequest>;
 export const BanGuildMemberBody = BanGuildMemberRequest.omit({guild_id: true, user_id: true});
 
 export type BanGuildMemberBody = z.infer<typeof BanGuildMemberBody>;
+
+export const AdminGuildInvitePauseRequest = z.object({
+	until: z.iso
+		.datetime()
+		.nullable()
+		.describe(
+			'Pause invites to the community until this time. A later pause already set is kept. null ends a pause set through this route',
+		),
+});
+
+export type AdminGuildInvitePauseRequest = z.infer<typeof AdminGuildInvitePauseRequest>;
+
+export const AdminGuildInvitePauseResponse = z.object({
+	status: z
+		.enum(['applied', 'noop', 'ineligible'])
+		.describe(
+			'applied when the pause changed, noop when nothing changed, ineligible when the community expects planned join waves',
+		),
+	invites_paused_until: z.iso.datetime().nullable().describe('When the pause ends, or null when there is none'),
+});
+
+export type AdminGuildInvitePauseResponse = z.infer<typeof AdminGuildInvitePauseResponse>;

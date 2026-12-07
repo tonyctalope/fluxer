@@ -100,6 +100,7 @@ const findInitialFocusTarget = (root: HTMLElement): HTMLElement | null => {
 	const focusable = root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
 	for (const element of focusable) {
 		if (element.getAttribute('aria-hidden') === 'true') continue;
+		if (element.hasAttribute('data-resizable-pane-edge')) continue;
 		return element;
 	}
 	return null;
@@ -119,6 +120,7 @@ function getPopoutMotion(
 	animationType: PopoutAnimationType,
 	shouldAnimate: boolean,
 	isOpen: boolean,
+	isRtl: boolean,
 ): {
 	initial: false | Record<string, number>;
 	animate: Record<string, number>;
@@ -132,7 +134,8 @@ function getPopoutMotion(
 		};
 	}
 	if (isProfileSlideAnimation(animationType)) {
-		const slideOffset = animationType === 'profile-slide-inverted' ? -10 : 10;
+		const baseOffset = animationType === 'profile-slide-inverted' ? -10 : 10;
+		const slideOffset = isRtl ? -baseOffset : baseOffset;
 		return {
 			initial: {opacity: 0, x: slideOffset},
 			animate: {opacity: isOpen ? 1 : 0, x: isOpen ? 0 : slideOffset},
@@ -169,6 +172,7 @@ const PopoutItem: React.FC<PopoutItemProps> = observer(
 		shouldAutoUpdate = true,
 		offsetMainAxis = 8,
 		offsetCrossAxis = 0,
+		ignoreTitlebarBoundary = false,
 		animationType = 'smooth',
 		constrainHeight = true,
 		containerClass,
@@ -182,6 +186,10 @@ const PopoutItem: React.FC<PopoutItemProps> = observer(
 	}) => {
 		useContext(LinguiContext);
 		const ownerDocument = target.ownerDocument;
+		const popoutLabel = useMemo(
+			() => target.getAttribute('aria-label') || target.textContent?.replace(/\s+/g, ' ').trim() || undefined,
+			[target],
+		);
 		const ownerWindow = ownerDocument.defaultView;
 		const positionReference = useMemo(
 			() => (frozenTargetRect ? createFrozenReference(frozenTargetRect, target) : target),
@@ -197,6 +205,7 @@ const PopoutItem: React.FC<PopoutItemProps> = observer(
 			placement: toDocumentPlacement(position, target),
 			offsetMainAxis,
 			offsetCrossAxis,
+			ignoreTitlebarBoundary,
 			shouldAutoUpdate: frozenTargetRect ? false : shouldAutoUpdate,
 			shouldObserveFloatingResize: !frozenTargetRect || !constrainHeight,
 			constrainHeight,
@@ -286,8 +295,9 @@ const PopoutItem: React.FC<PopoutItemProps> = observer(
 		const shouldShowOpenState = isVisible && !isClosingRequested;
 		const motionOpen = shouldShowOpenState && hasUsableReference && isPositioned;
 		const popoutMotion = useMemo(
-			() => getPopoutMotion(animationType, !prefersReducedMotion, motionOpen),
-			[animationType, motionOpen, prefersReducedMotion],
+			() =>
+				getPopoutMotion(animationType, !prefersReducedMotion, motionOpen, ownerDocument.documentElement.dir === 'rtl'),
+			[animationType, motionOpen, prefersReducedMotion, ownerDocument],
 		);
 		const transitionStyles = useMemo(() => {
 			return {
@@ -424,7 +434,8 @@ const PopoutItem: React.FC<PopoutItemProps> = observer(
 						<motion.div
 							id={popoutKey}
 							ref={mergedPopoutRef}
-							role="group"
+							role="dialog"
+							aria-label={popoutLabel}
 							className={clsx(styles.popout, containerClass)}
 							tabIndex={-1}
 							data-popout-key={popoutKey}

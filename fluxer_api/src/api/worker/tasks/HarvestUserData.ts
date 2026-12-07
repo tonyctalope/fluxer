@@ -33,6 +33,7 @@ import {
 } from '@app/api/channel/services/message/SelfMessageFilter';
 import type {OperatorPassCertificateRow, OperatorPassUnitRow} from '@app/api/database/types/OperatorPassTypes';
 import {isTainted} from '@app/api/experiment/ChannelThreadsGate';
+import {collectExtensionExportSections} from '@app/api/extension/ExtensionLifecycle';
 import type {IStorageService} from '@app/api/infrastructure/IStorageService';
 import {Logger} from '@app/api/Logger';
 import {getOperatorPassRepository} from '@app/api/middleware/ServiceSingletons';
@@ -117,9 +118,7 @@ interface ArchiveParams {
 	channelMessagesMap: Map<string, Array<HarvestedMessage>>;
 	payments: Array<Payment>;
 	oauthClients: Array<Application>;
-	authorizedIps: Array<{
-		ip: string;
-	}>;
+	authorizedNetworks: Array<{lastUsedAt: Date}>;
 	activityData: {
 		last_active_at: Date | null;
 		last_active_ip: string | null;
@@ -348,7 +347,7 @@ async function createAndUploadArchive(params: ArchiveParams): Promise<ArchiveRes
 		channelMessagesMap,
 		payments,
 		oauthClients,
-		authorizedIps,
+		authorizedNetworks,
 		activityData,
 		operatorPassCertificates,
 		storageService,
@@ -419,7 +418,7 @@ async function createAndUploadArchive(params: ArchiveParams): Promise<ArchiveRes
 		await archive.append(createArchiveJsonBuffer({applications: oauthClients.map(mapOAuthApplication)}), {
 			name: 'integrations/oauth.json',
 		});
-		await archive.append(createArchiveJsonBuffer(mapSecurityData({authorizedIps, activityData})), {
+		await archive.append(createArchiveJsonBuffer(mapSecurityData({authorizedNetworks, activityData})), {
 			name: 'account/security.json',
 		});
 	});
@@ -528,6 +527,7 @@ const harvestUserData: ArchiveTaskHandler = async (payload, helpers, attempt) =>
 			webAuthnCredentials,
 			mfaBackupCodes,
 			recoveryKitCreatedAt,
+			extensionSections,
 			createdGiftCodes,
 			payments,
 			storePurchases,
@@ -539,7 +539,7 @@ const harvestUserData: ArchiveTaskHandler = async (payload, helpers, attempt) =>
 			oauthClients,
 			connections,
 			pinnedDms,
-			authorizedIps,
+			authorizedNetworks,
 			activityData,
 		] = await Promise.all([
 			userRepository.listAuthSessions(userId),
@@ -554,6 +554,7 @@ const harvestUserData: ArchiveTaskHandler = async (payload, helpers, attempt) =>
 			userRepository.listWebAuthnCredentials(userId),
 			userRepository.listMfaBackupCodes(userId),
 			findRecoveryKitCreatedAt(userId),
+			collectExtensionExportSections(userId),
 			userRepository.findGiftCodesByCreator(userId),
 			paymentRepository.findPaymentsByUserId(userId),
 			storeEntitlementService.listStorePurchases(userId),
@@ -565,7 +566,7 @@ const harvestUserData: ArchiveTaskHandler = async (payload, helpers, attempt) =>
 			applicationRepository.listApplicationsByOwner(userId),
 			connectionRepository.findByUserId(userId),
 			userRepository.getPinnedDmsWithDetails(userId),
-			userRepository.getAuthorizedIps(userId),
+			userRepository.listAuthorizedNetworks(userId),
 			userRepository.getActivityTracking(userId),
 		]);
 		const operatorPassRepository = getOperatorPassRepository();
@@ -626,6 +627,7 @@ const harvestUserData: ArchiveTaskHandler = async (payload, helpers, attempt) =>
 			webAuthnCredentials,
 			mfaBackupCodes,
 			recoveryKitCreatedAt,
+			extensionSections,
 			createdGiftCodes,
 			payments,
 			storePurchases,
@@ -642,7 +644,7 @@ const harvestUserData: ArchiveTaskHandler = async (payload, helpers, attempt) =>
 			oauthClients,
 			connections,
 			pinnedDms,
-			authorizedIps,
+			authorizedNetworks,
 			activityData,
 		});
 		const userDataJsonBuffer = createArchiveJsonBuffer(userData);
@@ -662,7 +664,7 @@ const harvestUserData: ArchiveTaskHandler = async (payload, helpers, attempt) =>
 			channelMessagesMap,
 			payments,
 			oauthClients,
-			authorizedIps,
+			authorizedNetworks,
 			activityData,
 			operatorPassCertificates,
 			storageService,

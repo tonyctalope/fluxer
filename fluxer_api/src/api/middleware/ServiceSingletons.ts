@@ -13,6 +13,7 @@ import {StreamPreviewService} from '@app/api/channel/services/StreamPreviewServi
 import type {APIConfig} from '@app/api/config/APIConfig';
 import {ConnectionRepository} from '@app/api/connection/ConnectionRepository';
 import {DonationRepository} from '@app/api/donation/DonationRepository';
+import {EmailOutbox, resolveOutboxTemplates} from '@app/api/email/EmailOutbox';
 import {createEmailProvider} from '@app/api/email/EmailProviderFactory';
 import {EnforcementDecisionRepository} from '@app/api/enforcement/EnforcementDecisionRepository';
 import {FavoriteMemeRepository} from '@app/api/favorite_meme/FavoriteMemeRepository';
@@ -25,6 +26,7 @@ import {GuildDiscoveryService} from '@app/api/guild/services/GuildDiscoveryServi
 import {AssetDeletionQueue} from '@app/api/infrastructure/AssetDeletionQueue';
 import {AvatarService} from '@app/api/infrastructure/AvatarService';
 import {CachePurgeQueue, type IPurgeQueue, NoopPurgeQueue} from '@app/api/infrastructure/CachePurgeQueue';
+import {DisabledUnfurlerService} from '@app/api/infrastructure/DisabledUnfurlerService';
 import {DisabledVirusScanService} from '@app/api/infrastructure/DisabledVirusScanService';
 import {DiscriminatorService} from '@app/api/infrastructure/DiscriminatorService';
 import {EmailDnsValidationService} from '@app/api/infrastructure/EmailDnsValidationService';
@@ -77,6 +79,7 @@ import {
 } from '@app/api/operator_pass/OperatorPassWallPublisher';
 import {OperatorPassWallService} from '@app/api/operator_pass/OperatorPassWallService';
 import {PaymentDisputeRepository} from '@app/api/payment_disputes/PaymentDisputeRepository';
+import {isFailClosedRateLimitKey} from '@app/api/rate_limit_configs/FailClosedRateLimitKeys';
 import {ReadStateRepository} from '@app/api/read_state/ReadStateRepository';
 import {ReadStateRequestService} from '@app/api/read_state/ReadStateRequestService';
 import {ReadStateService} from '@app/api/read_state/ReadStateService';
@@ -99,11 +102,13 @@ import {VisionarySlotRepository} from '@app/api/user/repositories/VisionarySlotR
 import {UserActivityBuffer} from '@app/api/user/services/UserActivityBuffer';
 import {UserContactChangeLogService} from '@app/api/user/services/UserContactChangeLogService';
 import {awaitAll} from '@app/api/utils/ConcurrencyUtils';
+import {StoredSecretVerifier} from '@app/api/utils/StoredSecret';
 import {UserPermissionUtils} from '@app/api/utils/UserPermissionUtils';
 import {VoiceP2pConnectionReportRepository} from '@app/api/voice/VoiceP2pConnectionReportRepository';
 import {VoiceRepository} from '@app/api/voice/VoiceRepository';
 import {SweegoWebhookService} from '@app/api/webhook/SweegoWebhookService';
 import {WebhookRepository} from '@app/api/webhook/WebhookRepository';
+import {Counter, registerMetricsSection} from '@fluxer/hono/src/middleware/Metrics';
 import type {ICacheService} from '@pkgs/cache/src/ICacheService';
 import {KVCacheProvider} from '@pkgs/cache/src/providers/KVCacheProvider';
 import type {EmailConfig, UserBouncedEmailChecker} from '@pkgs/email/src/EmailProviderTypes';
@@ -111,6 +116,7 @@ import {EmailService} from '@pkgs/email/src/EmailService';
 import type {IEmailService} from '@pkgs/email/src/IEmailService';
 import {TestEmailService} from '@pkgs/email/src/TestEmailService';
 import {NatsConnectionManager} from '@pkgs/nats/src/NatsConnectionManager';
+import {FailoverRateLimitStore} from '@pkgs/rate_limit/src/FailoverRateLimitStore';
 import {RateLimitService} from '@pkgs/rate_limit/src/RateLimitService';
 import type {IVirusScanService} from '@pkgs/virus_scan/src/IVirusScanService';
 
@@ -177,6 +183,7 @@ export const getNatsConfigPublisher = singleton(
 
 export const getVisionarySlotRepository = singleton(() => new VisionarySlotRepository());
 export const getCacheService: () => ICacheService = singleton(() => new KVCacheProvider({client: getKVClient()}));
+export const getStoredSecretVerifier = singleton(() => new StoredSecretVerifier(getCacheService()));
 export const getCustomBadgeCatalog = singleton(
 	() =>
 		new CustomBadgeCatalog({
@@ -186,13 +193,36 @@ export const getCustomBadgeCatalog = singleton(
 			mediaEndpoint: () => Config.endpoints.media,
 		}),
 );
-export const getRateLimitService = singleton(() => new RateLimitService(getKVClient()));
+const rateLimitFallbacks = new Counter();
+const rateLimitFailClosed = new Counter();
+
+export const getRateLimitService = singleton(() => {
+	registerMetricsSection(() =>
+		rateLimitFallbacks.render(
+			'fluxer_api_rate_limit_local_fallback_total',
+			'Rate limit checks handled by the per-pod bucket after KV failed, timed out or was skipped',
+		),
+	);
+	registerMetricsSection(() =>
+		rateLimitFailClosed.render(
+			'fluxer_api_rate_limit_fail_closed_total',
+			'Security rate limit checks refused with 503 because KV failed or was skipped',
+		),
+	);
+	return new RateLimitService(
+		new FailoverRateLimitStore(getKVClient(), {
+			onFallback: (reason) => rateLimitFallbacks.inc(`reason="${reason}"`),
+			failClosed: isFailClosedRateLimitKey,
+			onFailClosed: () => rateLimitFailClosed.inc(),
+		}),
+	);
+});
 export const getEmailDnsValidationService = singleton(() => new EmailDnsValidationService());
 export const getOperatorPassEntitlementService = singleton(
 	() => new OperatorPassEntitlementService(getOperatorPassRepository()),
 );
 export const getOperatorPassWallService = singleton(
-	() => new OperatorPassWallService(getOperatorPassRepository(), getUserRepository()),
+	() => new OperatorPassWallService(getOperatorPassRepository(), getUserRepository(), getCacheService()),
 );
 
 interface OperatorPassWallInfrastructure {
@@ -244,7 +274,7 @@ function createEmailServiceForConfig(
 function createRuntimeEmailService(bouncedEmailChecker: UserBouncedEmailChecker): IEmailService {
 	return new Proxy({} as IEmailService, {
 		get(_target, property) {
-			return async (...args: Array<unknown>): Promise<boolean> => {
+			return async (...args: Array<unknown>): Promise<unknown> => {
 				const instanceConfigRepository = getInstanceConfigRepository();
 				const emailConfig = await instanceConfigRepository.getEffectiveEmailConfig();
 				const delegate = createEmailServiceForConfig(
@@ -257,7 +287,7 @@ function createRuntimeEmailService(bouncedEmailChecker: UserBouncedEmailChecker)
 				if (typeof method !== 'function') {
 					throw new Error(`Unknown email service method: ${String(property)}`);
 				}
-				return (method as (this: IEmailService, ...methodArgs: Array<unknown>) => Promise<boolean>).apply(
+				return (method as (this: IEmailService, ...methodArgs: Array<unknown>) => Promise<unknown>).apply(
 					delegate,
 					args,
 				);
@@ -337,7 +367,10 @@ export const getEmailService: () => IEmailService = singleton(() => {
 			return user?.emailBounced ?? false;
 		},
 	};
-	return createRuntimeEmailService(bouncedEmailChecker);
+	const runtime = createRuntimeEmailService(bouncedEmailChecker);
+	const templates = resolveOutboxTemplates(Config.email.outboxTemplates);
+	if (templates.size === 0) return runtime;
+	return new EmailOutbox({direct: runtime, cache: getCacheService(), workerService: getWorkerService, templates});
 });
 let _injectedUnfurlerService: IUnfurlerService | undefined;
 
@@ -345,7 +378,10 @@ export function setInjectedUnfurlerService(service: IUnfurlerService | undefined
 	_injectedUnfurlerService = service;
 }
 
-const getDefaultUnfurlerService = singleton(() => {
+const getDefaultUnfurlerService = singleton((): IUnfurlerService => {
+	if (!Config.unfurl.enabled) {
+		return new DisabledUnfurlerService();
+	}
 	const instanceConfigRepository = getInstanceConfigRepository();
 	const manager = new NatsConnectionManager({
 		url: Config.nats.coreUrl,
@@ -374,7 +410,9 @@ export const getReadStateService = singleton(() => new ReadStateService(getReadS
 export const getDiscriminatorService = singleton(
 	() => new DiscriminatorService(getUserRepository(), getCacheService(), getLimitConfigService()),
 );
-export const getBotAuthService = singleton(() => new BotAuthService(getApplicationRepository(), getUserRepository()));
+export const getBotAuthService = singleton(
+	() => new BotAuthService(getApplicationRepository(), getUserRepository(), getStoredSecretVerifier()),
+);
 export const getBotMfaMirrorService = singleton(
 	() => new BotMfaMirrorService(getApplicationRepository(), getUserRepository(), getGatewayService()),
 );
@@ -405,7 +443,7 @@ export const getEntityAssetService = singleton(
 		new EntityAssetService(getStorageService(), getMediaService(), getAssetDeletionQueue(), getLimitConfigService()),
 );
 export const getAdminApiKeyService = singleton(
-	() => new AdminApiKeyService(getAdminApiKeyRepository(), getSnowflakeService()),
+	() => new AdminApiKeyService(getAdminApiKeyRepository(), getSnowflakeService(), getStoredSecretVerifier()),
 );
 export const getAdminArchiveService = singleton(
 	() =>
@@ -425,7 +463,9 @@ export const getEntranceSoundService = singleton(
 export const getEntranceSoundPlayService = singleton(
 	() => new EntranceSoundPlayService(getEntranceSoundService(), getGatewayService(), getChannelRepository()),
 );
-export const getGatewayRequestService = singleton(() => new GatewayRequestService(getBotAuthService()));
+export const getGatewayRequestService = singleton(
+	() => new GatewayRequestService(getBotAuthService(), getGuildRepository()),
+);
 export const getGuildDiscoveryService = singleton(
 	() =>
 		new GuildDiscoveryService(

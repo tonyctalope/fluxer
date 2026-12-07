@@ -25,6 +25,13 @@ export function shouldShowPremiumFeatures(): boolean {
 	return !RuntimeConfig.isSelfHosted() || RuntimeConfig.premiumEnabled;
 }
 
+export function shouldShowFluxerPremiumIcon(): boolean {
+	if (DeveloperOptions.selfHostedModeOverride) {
+		return false;
+	}
+	return !RuntimeConfig.isSelfHosted();
+}
+
 export function arePremiumPurchasesAvailable(purchaseDisabled = false): boolean {
 	if (!shouldShowPremiumFeatures()) {
 		return false;
@@ -43,7 +50,7 @@ export function canServiceStripeSubscriptions(): boolean {
 }
 
 export function areGiftPurchasesAvailable(
-	priceIds: PriceIdsResponse | null | undefined,
+	priceIds: (PriceIdsResponse & {gift_6_month?: string | null}) | null | undefined,
 	purchaseDisabled = false,
 ): boolean {
 	if (!arePremiumPurchasesAvailable(purchaseDisabled)) {
@@ -52,7 +59,7 @@ export function areGiftPurchasesAvailable(
 	if (!RuntimeConfig.isSelfHosted()) {
 		return true;
 	}
-	return priceIds?.gift_1_month != null || priceIds?.gift_1_year != null;
+	return priceIds?.gift_1_month != null || priceIds?.gift_1_year != null || priceIds?.gift_6_month != null;
 }
 
 export function getStoreOwnedSubscription(

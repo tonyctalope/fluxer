@@ -5,6 +5,7 @@ import Initialization from '@app/features/app/state/Initialization';
 import {syncAccountUserData} from '@app/features/auth/state/AccountUserDataSync';
 import Authentication from '@app/features/auth/state/Authentication';
 import AuthSession from '@app/features/auth/state/AuthSession';
+import {flushBootHydration} from '@app/features/boot_state/BootHydration';
 import ChannelPins from '@app/features/channel/state/ChannelPins';
 import Channels from '@app/features/channel/state/Channels';
 import UserConnection from '@app/features/connection/state/UserConnection';
@@ -49,6 +50,7 @@ import UserSettings from '@app/features/user/state/UserSettings';
 import Users from '@app/features/user/state/Users';
 import WebAuthnCredentials, {type WebAuthnCredential} from '@app/features/user/state/WebAuthnCredentials';
 import RtcRegions from '@app/features/voice/state/RtcRegions';
+import StageChannels from '@app/features/voice/state/StageChannels';
 import {seedVoiceStatesFromReady} from '@app/features/voice/VoiceGatewayLifecycle';
 import type {RtcRegionResponse, Channel as WireChannel} from '@fluxer/schema/src/domains/channel/ChannelSchemas';
 import type {
@@ -80,6 +82,7 @@ export interface ReadyPayload {
 	auth_session_id_hash?: string;
 	rtc_regions?: Array<RtcRegionResponse>;
 	webauthn_credentials?: Array<WebAuthnCredential>;
+	stage_channels?: boolean;
 }
 
 class GatewayReadyIdentityMismatchError extends Error {
@@ -105,6 +108,7 @@ export function handleReady(data: ReadyPayload, context: GatewayHandlerContext):
 	if (expectedUserId != null && data.user.id !== expectedUserId) {
 		throw new GatewayReadyIdentityMismatchError(expectedUserId, data.user.id);
 	}
+	flushBootHydration();
 	runInAction(() => handleReadyInternal(data, context, accountKey));
 }
 
@@ -112,7 +116,7 @@ function handleReadyInternal(data: ReadyPayload, context: GatewayHandlerContext,
 	const currentSessionId = data.session_id;
 	const isNewSession = context.previousSessionId !== null && context.previousSessionId !== currentSessionId;
 	if (isNewSession) {
-		logger.info(
+		logger.debug(
 			`New session detected (previous: ${context.previousSessionId}, current: ${currentSessionId}), clearing message state`,
 		);
 		Messages.handleSessionInvalidated();
@@ -148,7 +152,7 @@ function handleReadyInternal(data: ReadyPayload, context: GatewayHandlerContext,
 	Relationships.loadRelationships(data.relationships ?? []);
 	FavoriteMemes.loadFavoriteMemes(data.favorite_memes ?? []);
 	RtcRegions.setRegions(data.rtc_regions ?? []);
-	Users.handleGatewayReady(accountKey, data.user);
+	Users.handleGatewayReady(accountKey, data.user, {keepRestoredUsers: Initialization.isStale});
 	Users.cacheUsers(data.users ?? []);
 	syncAccountUserData(accountKey, data.user);
 	Authentication.handleGatewayReady({user: data.user});
@@ -156,7 +160,8 @@ function handleReadyInternal(data: ReadyPayload, context: GatewayHandlerContext,
 	UserSettings.handleGatewayReady(data.user_settings);
 	GuildList.handleGatewayReady(guilds);
 	GuildCount.handleGatewayReady(guilds);
-	GuildMembers.handleGatewayReady(guilds);
+	GuildMembers.handleGatewayReady(guilds, {keepRestoredMembers: Initialization.isStale});
+	MemberSidebar.handleGatewayReady();
 	GuildVerification.handleGatewayReady();
 	ThreadGuilds.handleGatewayReady(guilds);
 	Channels.handleGatewayReady({channels});
@@ -166,7 +171,9 @@ function handleReadyInternal(data: ReadyPayload, context: GatewayHandlerContext,
 	ForumReadState.handleGatewayReady();
 	NavigationSideEffects.handleGatewayReady();
 	AuthSession.handleGatewayReady(data.auth_session_id_hash ?? null);
-	MessageReactions.handleGatewayReady();
+	if (!Initialization.isStale) {
+		MessageReactions.handleGatewayReady();
+	}
 	Sticker.handleGatewayReady(guilds);
 	Emoji.handleGatewayReady({guilds});
 	Permission.handleGatewayReady();
@@ -183,6 +190,7 @@ function handleReadyInternal(data: ReadyPayload, context: GatewayHandlerContext,
 	});
 	GuildReadState.handleGatewayReady();
 	Presence.handleGatewayReady(data.user, guilds, data.presences);
+	StageChannels.handleGatewayReady(data.stage_channels === true, guilds);
 	seedVoiceStatesFromReady(guilds);
 	if (!context.setReady()) return;
 	Initialization.setReady();

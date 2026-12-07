@@ -34,6 +34,7 @@ import {HarvestedMessagesSchema, harvestUserArchive} from '@app/api/test/UserArc
 import {clearWorkerDependencies, setWorkerDependencies} from '@app/api/worker/WorkerContext';
 import {initializeWorkerDependencies, type WorkerDependencies} from '@app/api/worker/WorkerDependencies';
 import {AccountIdentityModes} from '@fluxer/constants/src/AccountIdentityConstants';
+import {AttestedAgeFloors} from '@fluxer/constants/src/AgeRangeConstants';
 import {makeBucket} from '@fluxer/snowflake/src/SnowflakeBuckets';
 import {afterAll, afterEach, beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import {z} from 'zod';
@@ -326,6 +327,17 @@ describe('harvested user data', () => {
 		]);
 	});
 
+	it('exports the stored age range', async () => {
+		const user = await deps.userRepository.findUniqueAssert(AUTHOR);
+		await deps.userRepository.patchUpsert(
+			AUTHOR,
+			{attested_age_floor: AttestedAgeFloors.ADULT, age_attested_at: new Date('2026-11-01T08:00:00.000Z')},
+			user.toRow(),
+		);
+		const data = await exportUserData({});
+		expect(data.user).toMatchObject({age_range: 'adult', age_range_received_at: '2026-11-01T08:00:00.000Z'});
+	});
+
 	it('leaves the recovery kit out when the account has none', async () => {
 		const data = await exportUserData({});
 		expect('recovery_kit' in data).toBe(false);
@@ -397,6 +409,8 @@ describe('harvested user settings', () => {
 			],
 			afk_timeout: 300,
 			time_format: 1,
+			regional_format: 'de-DE',
+			timestamp_format: 1,
 			trusted_domains: new Set(['example.com']),
 			default_hide_muted_channels: false,
 			sensitive_content_friend_dm_filter: 0,
@@ -441,6 +455,8 @@ describe('harvested user settings', () => {
 			guild_folders: [{id: 4, name: 'Notes', color: 42, flags: 1, icon: 'folder', guild_ids: ['3000000000000000000']}],
 			afk_timeout: 300,
 			time_format: 1,
+			regional_format: 'de-DE',
+			timestamp_format: 1,
 			suppress_unprivileged_self_mentions: true,
 			suppress_unprivileged_self_mentions_bypass_user_ids: ['6000000000000000000'],
 			staff_dm_access_user_ids: ['7000000000000000000'],

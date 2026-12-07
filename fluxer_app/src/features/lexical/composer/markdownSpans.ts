@@ -2,7 +2,10 @@
 
 import {ParserFlags} from '@app/features/messaging/utils/markdown/parser/Enums';
 import {MAX_LINE_LENGTH} from '@app/features/messaging/utils/markdown/parser/MarkdownConstants';
-import {parseMarkdownAstWithWasm} from '@app/features/messaging/utils/markdown/parser/MarkdownParserWasm';
+import {
+	isMarkdownParserReady,
+	parseMarkdownAstWithWasm,
+} from '@app/features/messaging/utils/markdown/parser/MarkdownParserWasm';
 import type {Node} from '@app/features/messaging/utils/markdown/parser/Nodes';
 import {normalizeUrl} from '@app/features/messaging/utils/markdown/parser/UrlUtils';
 import {findUrlEnd} from '@app/features/messaging/utils/markdown/UrlSpanUtils';
@@ -71,6 +74,7 @@ interface AlignContext {
 	failed: boolean;
 	listIndentLevel: number | null;
 	closers: Array<string>;
+	implicit: MarkdownHlFormat;
 }
 
 type AlignAttempt = {type: 'aligned'; spans: Array<MarkdownSpan>} | {type: 'desynced'; pos: number};
@@ -91,8 +95,32 @@ export function computeMarkdownHighlightSpans(
 		return cached;
 	}
 	const spans = computeMarkdownHighlightResult(source, parserFlags).spans;
-	highlightCache.set(key, spans);
+	if (isMarkdownParserReady()) {
+		highlightCache.set(key, spans);
+	}
 	return spans;
+}
+
+export function isCoveredByCode(spans: ReadonlyArray<MarkdownSpan>, start: number, end: number): boolean {
+	return spans.some(
+		(span) =>
+			span.role === 'content' && (span.format & MarkdownHl.code) !== 0 && span.start <= start && span.end >= end,
+	);
+}
+
+function closeOpenCodeFence(source: string): string {
+	let fenceLength = 3;
+	for (const [run] of source.matchAll(/`{3,}/g)) {
+		fenceLength = Math.max(fenceLength, run.length);
+	}
+	return `${source}\n${'`'.repeat(fenceLength)}`;
+}
+
+export function isInsideMarkdownCode(source: string, start: number, end: number, parserFlags?: number): boolean {
+	if (!source.includes('`')) {
+		return false;
+	}
+	return isCoveredByCode(computeMarkdownHighlightSpans(closeOpenCodeFence(source), parserFlags), start, end);
 }
 
 export function splitSpansByLine(
@@ -222,15 +250,45 @@ function segmentEndFrom(source: string, offset: number): number {
 }
 
 function alignSegment(source: string, parserFlags: number): AlignAttempt {
-	const ctx: AlignContext = {source, pos: 0, spans: [], failed: false, listIndentLevel: null, closers: []};
+	let nodes: Array<Node>;
 	try {
-		const nodes = parseMarkdownAstWithWasm(source, parserFlags & DEFAULT_COMPOSER_MARKDOWN_FLAGS).nodes;
+		nodes = parseMarkdownAstWithWasm(source, parserFlags & DEFAULT_COMPOSER_MARKDOWN_FLAGS).nodes;
+	} catch {
+		return {type: 'desynced', pos: 0};
+	}
+	const attempt = alignNodes(source, nodes, null);
+	if (attempt.type === 'aligned') {
+		return attempt;
+	}
+	const outer = findOuterMarker(source);
+	if (outer == null) {
+		return attempt;
+	}
+	const retry = alignNodes(source, nodes, outer);
+	return retry.type === 'aligned' ? retry : attempt;
+}
+
+function alignNodes(source: string, nodes: Array<Node>, outer: OuterMarker | null): AlignAttempt {
+	const ctx: AlignContext = {
+		source,
+		pos: 0,
+		spans: [],
+		failed: false,
+		listIndentLevel: null,
+		closers: [],
+		implicit: outer?.bits ?? MarkdownHl.none,
+	};
+	try {
 		while (ctx.pos < source.length) {
 			const blank = /^[ \t\r]*\n/.exec(source.slice(ctx.pos));
 			if (blank == null) {
 				break;
 			}
 			pushContent(ctx, ctx.pos + blank[0].length, MarkdownHl.none);
+		}
+		if (outer != null) {
+			pushContent(ctx, ctx.pos + (LINE_WHITESPACE_RE.exec(source.slice(ctx.pos))?.[0].length ?? 0), MarkdownHl.none);
+			pushMarker(ctx, outer.marker.length, outer.bits);
 		}
 		for (let index = 0; index < nodes.length; index += 1) {
 			if (ctx.failed) {
@@ -240,6 +298,9 @@ function alignSegment(source: string, parserFlags: number): AlignAttempt {
 				advanceSequenceGap(nodes, index, MarkdownHl.none, ctx);
 			}
 			alignNode(nodes[index]!, MarkdownHl.none, ctx);
+		}
+		if (outer != null && !ctx.failed) {
+			expectMarker(ctx, outer.closer, outer.bits);
 		}
 	} catch {
 		return {type: 'desynced', pos: ctx.pos};
@@ -254,6 +315,50 @@ function alignSegment(source: string, parserFlags: number): AlignAttempt {
 		pushContent(ctx, source.length, MarkdownHl.none);
 	}
 	return {type: 'aligned', spans: ctx.spans};
+}
+
+interface OuterMarker {
+	marker: string;
+	closer: string;
+	bits: number;
+}
+
+const OUTER_RUN_BITS: Readonly<Record<string, number>> = {
+	'*': MarkdownHl.italic,
+	'**': MarkdownHl.bold,
+	'***': MarkdownHl.italic | MarkdownHl.bold,
+	_: MarkdownHl.italic,
+	__: MarkdownHl.underline,
+	___: MarkdownHl.italic | MarkdownHl.bold,
+	'~~': MarkdownHl.strike,
+};
+
+function findOuterMarker(source: string): OuterMarker | null {
+	const lines = source.split('\n');
+	const first = lines.findIndex((line) => line.trim() !== '');
+	const last = lines.findLastIndex((line) => line.trim() !== '');
+	if (first < 0 || first === last) {
+		return null;
+	}
+	const opening = lines[first]!.replace(LINE_WHITESPACE_RE, '');
+	const marker = /^[*_~|]+/.exec(opening)?.[0];
+	if (marker == null || marker.includes('|') || /^[ \t\r\0]/.test(opening.slice(marker.length))) {
+		return null;
+	}
+	let bits = MarkdownHl.none;
+	for (const run of marker.match(/\*+|_+|~+/g) ?? []) {
+		const runBits = OUTER_RUN_BITS[run];
+		if (runBits == null || (bits & runBits) !== 0) {
+			return null;
+		}
+		bits |= runBits;
+	}
+	const closer = [...marker].reverse().join('');
+	const closing = lines[last]!.replace(/[ \t\r]+$/, '');
+	if (!closing.endsWith(closer) || /[ \t\r\0\\]$/.test(closing.slice(0, -closer.length))) {
+		return null;
+	}
+	return {marker, closer, bits};
 }
 
 function pushMarker(ctx: AlignContext, length: number, format: MarkdownHlFormat): void {
@@ -300,7 +405,29 @@ function alignEnclosed(children: Array<Node>, closer: string, format: MarkdownHl
 	ctx.closers.pop();
 }
 
+const IMPLICIT_WRAPPERS: Partial<Record<Node['type'], {markers: ReadonlyArray<string>; bit: number}>> = {
+	Strong: {markers: ['**', '__'], bit: MarkdownHl.bold},
+	Emphasis: {markers: ['*', '_'], bit: MarkdownHl.italic},
+	Underline: {markers: ['__'], bit: MarkdownHl.underline},
+	Strikethrough: {markers: ['~~'], bit: MarkdownHl.strike},
+};
+
+function alignImplicit(node: Node, format: MarkdownHlFormat, ctx: AlignContext): boolean {
+	const implicit = IMPLICIT_WRAPPERS[node.type];
+	if (implicit == null || (ctx.implicit & implicit.bit) === 0 || !('children' in node)) {
+		return false;
+	}
+	if (implicit.markers.some((marker) => ctx.source.startsWith(marker, ctx.pos))) {
+		return false;
+	}
+	alignChildren(node.children, format | implicit.bit, ctx);
+	return true;
+}
+
 function alignNode(node: Node, format: MarkdownHlFormat, ctx: AlignContext): void {
+	if (alignImplicit(node, format, ctx)) {
+		return;
+	}
 	const wrapper = WRAPPERS[node.type];
 	if (wrapper != null && 'children' in node) {
 		const next = format | wrapper.bit;
@@ -392,7 +519,7 @@ function alignNode(node: Node, format: MarkdownHlFormat, ctx: AlignContext): voi
 			return;
 		}
 		case 'Blockquote': {
-			alignBlockquote(node.children, format | MarkdownHl.blockquote, ctx);
+			alignBlockquote(node.children, format | MarkdownHl.blockquote, ctx, false);
 			return;
 		}
 		case 'Sequence': {
@@ -408,6 +535,10 @@ function alignNode(node: Node, format: MarkdownHlFormat, ctx: AlignContext): voi
 			return;
 		}
 		case 'Emoji': {
+			if (node.kind.kind === 'Standard' && ctx.source.startsWith(`:${node.kind.name}:`, ctx.pos)) {
+				pushContent(ctx, ctx.pos + node.kind.name.length + 2, format);
+				return;
+			}
 			alignOpaque(EMOJI_TOKEN_RE, node.kind.kind === 'Standard' ? node.kind.raw : null, format, ctx);
 			return;
 		}
@@ -420,7 +551,7 @@ function alignNode(node: Node, format: MarkdownHlFormat, ctx: AlignContext): voi
 			return;
 		}
 		case 'Alert': {
-			alignAlert(format, ctx);
+			alignBlockquote(node.children, format | MarkdownHl.blockquote, ctx, true);
 			return;
 		}
 		case 'Table': {
@@ -829,7 +960,9 @@ function alignLinePrefixed(children: Array<Node>, format: MarkdownHlFormat, ctx:
 	alignChildren(children, format, ctx);
 }
 
-function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: AlignContext): void {
+const ALERT_HEADER_RE = /^\[![^\]\n]*\][ \t\r]*/;
+
+function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: AlignContext, alert: boolean): void {
 	const start = ctx.pos;
 	let trimmedStart = start;
 	while (ctx.source[trimmedStart] === ' ' || ctx.source[trimmedStart] === '\t' || ctx.source[trimmedStart] === '\r') {
@@ -840,7 +973,7 @@ function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: A
 	const sourceOffsets: Array<number> = [];
 	let virtualSource = '';
 	let blockEnd = start;
-	if (ctx.source.startsWith('>>> ', trimmedStart)) {
+	if (!alert && ctx.source.startsWith('>>> ', trimmedStart)) {
 		const contentStart = trimmedStart + 4;
 		markerRanges.push({start, end: contentStart, quote: true});
 		virtualSource = ctx.source.slice(contentStart);
@@ -849,7 +982,7 @@ function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: A
 		}
 		blockEnd = ctx.source.length;
 	} else {
-		const lines: Array<{start: number; end: number; prefixEnd: number; contentStart: number}> = [];
+		const lines: Array<{start: number; end: number; prefixEnd: number; headerEnd: number; contentStart: number}> = [];
 		let lineStart = start;
 		while (lineStart <= ctx.source.length) {
 			const newline = ctx.source.indexOf('\n', lineStart);
@@ -861,9 +994,18 @@ function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: A
 			if (!ctx.source.startsWith('> ', quoteStart)) {
 				break;
 			}
-			const rest = ctx.source.slice(quoteStart + 2, lineEnd);
-			const contentStart = /^[ \t\r]*$/.test(rest) ? lineEnd : quoteStart + 2;
-			lines.push({start: lineStart, end: lineEnd, prefixEnd: quoteStart + 2, contentStart});
+			let headerEnd = quoteStart + 2;
+			if (alert && lines.length === 0) {
+				const header = ALERT_HEADER_RE.exec(ctx.source.slice(headerEnd, lineEnd));
+				if (header == null) {
+					ctx.failed = true;
+					return;
+				}
+				headerEnd += header[0].length;
+			}
+			const rest = ctx.source.slice(headerEnd, lineEnd);
+			const contentStart = /^[ \t\r]*$/.test(rest) ? lineEnd : headerEnd;
+			lines.push({start: lineStart, end: lineEnd, prefixEnd: quoteStart + 2, headerEnd, contentStart});
 			if (newline < 0) {
 				break;
 			}
@@ -876,8 +1018,11 @@ function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: A
 		for (let index = 0; index < lines.length; index += 1) {
 			const line = lines[index]!;
 			markerRanges.push({start: line.start, end: line.prefixEnd, quote: true});
-			if (line.contentStart > line.prefixEnd) {
-				blankRanges.push({start: line.prefixEnd, end: line.contentStart});
+			if (line.headerEnd > line.prefixEnd) {
+				markerRanges.push({start: line.prefixEnd, end: line.headerEnd, quote: false});
+			}
+			if (line.contentStart > line.headerEnd) {
+				blankRanges.push({start: line.headerEnd, end: line.contentStart});
 			}
 			let repeatedPrefix = line.contentStart;
 			while (ctx.source.startsWith('> ', repeatedPrefix) && repeatedPrefix < line.end) {
@@ -902,6 +1047,7 @@ function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: A
 		failed: false,
 		listIndentLevel: null,
 		closers: [],
+		implicit: ctx.implicit,
 	};
 	if (children.length === 0) {
 		pushContent(virtualContext, virtualSource.length, format);
@@ -969,45 +1115,6 @@ function alignBlockquote(children: Array<Node>, format: MarkdownHlFormat, ctx: A
 		runStart = position;
 	}
 	ctx.pos = blockEnd;
-}
-
-function alignAlert(format: MarkdownHlFormat, ctx: AlignContext): void {
-	const bodyFormat = format | MarkdownHl.blockquote;
-	let firstLine = true;
-	while (true) {
-		let quoteStart = ctx.pos;
-		while (ctx.source[quoteStart] === ' ' || ctx.source[quoteStart] === '\t' || ctx.source[quoteStart] === '\r') {
-			quoteStart += 1;
-		}
-		if (!ctx.source.startsWith('> ', quoteStart)) {
-			ctx.failed = true;
-			return;
-		}
-		const newline = ctx.source.indexOf('\n', ctx.pos);
-		const lineEnd = newline < 0 ? ctx.source.length : newline;
-		pushMarker(ctx, quoteStart + 2 - ctx.pos, bodyFormat | MarkdownHl.blockquoteMarker);
-		if (firstLine) {
-			const close = ctx.source.indexOf(']', ctx.pos);
-			if (!ctx.source.startsWith('[!', ctx.pos) || close < 0 || close >= lineEnd) {
-				ctx.failed = true;
-				return;
-			}
-			pushMarker(ctx, close + 1 - ctx.pos, bodyFormat);
-			firstLine = false;
-		}
-		pushContent(ctx, lineEnd, bodyFormat);
-		if (newline < 0) {
-			return;
-		}
-		let nextQuote = newline + 1;
-		while (ctx.source[nextQuote] === ' ' || ctx.source[nextQuote] === '\t' || ctx.source[nextQuote] === '\r') {
-			nextQuote += 1;
-		}
-		if (!ctx.source.startsWith('> ', nextQuote)) {
-			return;
-		}
-		pushContent(ctx, newline + 1, bodyFormat);
-	}
 }
 
 function alignTable(node: Extract<Node, {type: 'Table'}>, format: MarkdownHlFormat, ctx: AlignContext): void {
@@ -1150,6 +1257,12 @@ const DROPPED_WHITESPACE_RE = /^[ \t\r]+\n/;
 const LINE_WHITESPACE_RE = /^[ \t\r]+/;
 
 const REPLACEMENT_CHARACTER = '\uFFFD';
+const TEXT_PRESENTATION_SELECTOR = '\uFE0F';
+const PLAINTEXT_SYMBOL_SHORTCODES: Readonly<Record<string, string>> = {
+	'\u2122': ':tm:',
+	'\u00A9': ':copyright:',
+	'\u00AE': ':registered:',
+};
 const UNPAIRED_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 function isUnpairedSurrogateAt(text: string, index: number): boolean {
@@ -1209,6 +1322,15 @@ function advancePastText(
 		}
 		if (source[pos] === content[ci]) {
 			pos += 1;
+			ci += 1;
+			if (source[pos] === TEXT_PRESENTATION_SELECTOR && PLAINTEXT_SYMBOL_SHORTCODES[source[pos - 1]!] != null) {
+				pos += 1;
+			}
+			continue;
+		}
+		const symbolShortcode = PLAINTEXT_SYMBOL_SHORTCODES[content[ci]!];
+		if (symbolShortcode != null && source.startsWith(symbolShortcode, pos)) {
+			pos += symbolShortcode.length;
 			ci += 1;
 			continue;
 		}

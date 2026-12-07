@@ -2,15 +2,19 @@
 
 import {createTestAccount} from '@app/api/auth/tests/AuthTestUtils';
 import {createUserID, type UserID} from '@app/api/BrandedTypes';
-import {Config} from '@app/api/Config';
 import {getKVClient} from '@app/api/middleware/ServiceRegistry';
-import {getCacheService, getOperatorPassWallService, getUserRepository} from '@app/api/middleware/ServiceSingletons';
+import {
+	getCacheService,
+	getChannelRepository,
+	getOperatorPassWallService,
+	getUserRepository,
+} from '@app/api/middleware/ServiceSingletons';
 import {OperatorPassCertificateService} from '@app/api/operator_pass/OperatorPassCertificateService';
 import {
 	endOperatorPassesForDeletion,
 	OperatorPassHoldingService,
 } from '@app/api/operator_pass/OperatorPassHoldingService';
-import {OperatorPassLabsRoleService} from '@app/api/operator_pass/OperatorPassLabsRole';
+import {type OperatorPassLabsRoleDeps, OperatorPassLabsRoleService} from '@app/api/operator_pass/OperatorPassLabsRole';
 import {OperatorPassRepository} from '@app/api/operator_pass/OperatorPassRepository';
 import {
 	describeOperatorPassVisionary,
@@ -25,20 +29,15 @@ import {OPERATOR_PASS_TERMS_VERSION} from '@pkgs/email/src/operator_pass_terms/O
 import {TestEmailService} from '@pkgs/email/src/TestEmailService';
 import {afterAll, beforeAll, expect, test, vi} from 'vitest';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const VISIONARY_SINCE = new Date('2025-03-14T09:30:00.000Z');
 
 let harness: ApiTestHarness;
-let priceRisesAt: Date | null;
 
 beforeAll(async () => {
 	harness = await createApiTestHarness();
-	priceRisesAt = Config.operatorPass.priceRisesAt;
-	Config.operatorPass.priceRisesAt = new Date(Date.now() + 30 * DAY_MS);
 });
 
 afterAll(async () => {
-	Config.operatorPass.priceRisesAt = priceRisesAt;
 	await harness.shutdown();
 });
 
@@ -63,10 +62,14 @@ function createServices() {
 	const repository = new OperatorPassRepository();
 	const emails = new TestEmailService();
 	const userRepository = getUserRepository();
-	const roleService = new OperatorPassLabsRoleService(
-		{getMember: vi.fn(async () => null)} as unknown as ConstructorParameters<typeof OperatorPassLabsRoleService>[0],
-		{members: {}} as unknown as ConstructorParameters<typeof OperatorPassLabsRoleService>[1],
-	);
+	const roleService = new OperatorPassLabsRoleService({
+		guildRepository: {getMember: vi.fn(async () => null)} as unknown as OperatorPassLabsRoleDeps['guildRepository'],
+		guildService: {members: {}} as unknown as OperatorPassLabsRoleDeps['guildService'],
+		userRepository,
+		cacheService: getCacheService(),
+		channelRepository: getChannelRepository(),
+		channelOverwrites: {systemSetMemberOverwrite: vi.fn()},
+	});
 	const deliverToLabs = vi.spyOn(roleService, 'deliver');
 	const wallService = getOperatorPassWallService();
 	const dispatchPresence = vi.fn();

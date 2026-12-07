@@ -148,7 +148,7 @@ describe('Reaction emoji matching', () => {
 		await react(s, second, requested);
 		await react(s, second, requested);
 
-		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'coin'}, count: 2}]);
+		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'coin'}, count: 2, me: false}]);
 		expect(await reactorIds(s, requested)).toEqual([first.userId, second.userId].sort());
 		expect(dispatchedEmoji('MESSAGE_REACTION_ADD')).toEqual({id: s.emoji.id, name: 'coin', animated: false});
 	});
@@ -159,7 +159,7 @@ describe('Reaction emoji matching', () => {
 		await react(s, first, `:coin:${s.emoji.id}`);
 		await react(s, second, `coin:${s.emoji.id}`);
 
-		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'coin'}, count: 2}]);
+		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'coin'}, count: 2, me: false}]);
 	});
 
 	it('keeps one reaction per custom emoji across a rename', async () => {
@@ -169,7 +169,7 @@ describe('Reaction emoji matching', () => {
 		await renameEmojiToBean(s);
 		await react(s, second, `bean:${s.emoji.id}`);
 
-		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'coin'}, count: 2}]);
+		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'coin'}, count: 2, me: false}]);
 		await remove(s.owner, reactionsPath(s, `bean:${s.emoji.id}`));
 
 		expect(await messageReactions(s)).toEqual([]);
@@ -187,7 +187,7 @@ describe('Reaction emoji matching', () => {
 			createEmojiID(BigInt(s.emoji.id)),
 		);
 
-		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'bean'}, count: 2}]);
+		expect(await messageReactions(s)).toEqual([{emoji: {id: s.emoji.id, name: 'bean'}, count: 2, me: false}]);
 		expect(await reactorIds(s, `coin:${s.emoji.id}`)).toEqual([first.userId, second.userId].sort());
 		await remove(second, `${reactionsPath(s, `coin:${s.emoji.id}`)}/@me`);
 		expect(await reactorIds(s, `coin:${s.emoji.id}`)).toEqual([first.userId]);
@@ -195,6 +195,29 @@ describe('Reaction emoji matching', () => {
 		await remove(s.owner, reactionsPath(s, `coin:${s.emoji.id}`));
 
 		expect(await messageReactions(s)).toEqual([]);
+	});
+
+	it('counts each distinct emoji once, up to the given limit', async () => {
+		const s = await setup();
+		const [first, second] = s.reactors;
+		const other = await createEmoji(harness, s.owner.token, s.guildId, {name: 'bean', image: getPngDataUrl()});
+		await react(s, first, '\u{1F525}');
+		await react(s, second, '\u{1F44D}');
+		await react(s, first, `coin:${s.emoji.id}`);
+		await react(s, second, `bean:${other.id}`);
+		const repository = getChannelRepository().messageInteractions;
+		const channelId = createChannelID(BigInt(s.channelId));
+		const messageId = createMessageID(BigInt(s.messageId));
+		await repository.addReaction(
+			channelId,
+			messageId,
+			createUserID(BigInt(second.userId)),
+			'old',
+			createEmojiID(BigInt(s.emoji.id)),
+		);
+
+		expect(await repository.countUniqueReactions(channelId, messageId, 30)).toBe(4);
+		expect(await repository.countUniqueReactions(channelId, messageId, 3)).toBe(3);
 	});
 
 	it.each([
@@ -221,6 +244,6 @@ describe('Reaction emoji matching', () => {
 
 		await remove(s.owner, reactionsPath(s, '\u2764'));
 
-		expect(await messageReactions(s)).toEqual([{emoji: {id: null, name: '\u2764\uFE0F'}, count: 1}]);
+		expect(await messageReactions(s)).toEqual([{emoji: {id: null, name: '\u2764\uFE0F'}, count: 1, me: false}]);
 	});
 });

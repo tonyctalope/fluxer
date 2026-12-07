@@ -45,12 +45,14 @@ export class Guild {
 	readonly rulesChannelId: ChannelID | null;
 	readonly afkChannelId: ChannelID | null;
 	readonly afkTimeout: number;
+	readonly maxStageVideoChannelUsers: number | null;
 	readonly disabledOperations: number;
 	readonly memberCount: number;
 	private readonly auditLogsIndexedAt: Date | null;
 	readonly membersIndexedAt: Date | null;
 	readonly messageHistoryCutoff: Date | null;
 	readonly invitesPausedUntil: Date | null;
+	readonly plannedJoinWavesUntil: Date | null;
 	readonly version: number;
 
 	constructor(row: GuildRow) {
@@ -87,12 +89,14 @@ export class Guild {
 		this.rulesChannelId = row.rules_channel_id ?? null;
 		this.afkChannelId = row.afk_channel_id ?? null;
 		this.afkTimeout = row.afk_timeout ?? 0;
+		this.maxStageVideoChannelUsers = row.max_stage_video_channel_users ?? null;
 		this.disabledOperations = row.disabled_operations ?? 0;
 		this.memberCount = row.member_count ?? 0;
 		this.auditLogsIndexedAt = row.audit_logs_indexed_at ?? null;
 		this.membersIndexedAt = row.members_indexed_at ?? null;
 		this.messageHistoryCutoff = row.message_history_cutoff ?? null;
 		this.invitesPausedUntil = row.invites_paused_until ?? null;
+		this.plannedJoinWavesUntil = row.planned_join_waves_until ?? null;
 		this.version = row.version;
 	}
 
@@ -128,12 +132,14 @@ export class Guild {
 			rules_channel_id: this.rulesChannelId,
 			afk_channel_id: this.afkChannelId,
 			afk_timeout: this.afkTimeout,
+			max_stage_video_channel_users: this.maxStageVideoChannelUsers,
 			disabled_operations: this.disabledOperations,
 			member_count: this.memberCount,
 			audit_logs_indexed_at: this.auditLogsIndexedAt,
 			members_indexed_at: this.membersIndexedAt,
 			message_history_cutoff: this.messageHistoryCutoff,
 			invites_paused_until: this.invitesPausedUntil,
+			planned_join_waves_until: this.plannedJoinWavesUntil,
 			version: this.version,
 		};
 	}

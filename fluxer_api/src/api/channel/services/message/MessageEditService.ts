@@ -19,6 +19,7 @@ import type {MessageWriteLock} from '@app/api/channel/services/message/MessageWr
 import {isPersonalNotesChannelId} from '@app/api/channel/services/PersonalNotesChannelRepair';
 import {assertThreadInteractionAllowed} from '@app/api/channel/services/thread/ThreadInteractionGuards';
 import type {ThreadViewer} from '@app/api/experiment/ChannelThreadsGate';
+import {emitProductEvent} from '@app/api/infrastructure/events/ProductEvents';
 import type {IGatewayService} from '@app/api/infrastructure/IGatewayService';
 import {Logger} from '@app/api/Logger';
 import type {RequestCache} from '@app/api/middleware/RequestCacheMiddleware';
@@ -30,7 +31,6 @@ import {isDirectDeliverySuppressed} from '@app/api/user/UserHelpers';
 import {assertGuildMemberCanCommunicate} from '@app/api/utils/GuildCommunicationUtils';
 import {Permissions} from '@fluxer/constants/src/ChannelConstants';
 import {GuildOperations} from '@fluxer/constants/src/GuildConstants';
-import {UserFlags} from '@fluxer/constants/src/UserConstants';
 import {UnknownMessageError} from '@fluxer/errors/src/domains/channel/UnknownMessageError';
 import {FeatureTemporarilyDisabledError} from '@fluxer/errors/src/domains/core/FeatureTemporarilyDisabledError';
 import {MissingPermissionsError} from '@fluxer/errors/src/domains/core/MissingPermissionsError';
@@ -175,7 +175,6 @@ export class MessageEditService {
 				channel,
 			});
 		}
-		const isBugHunterBot = !!user?.isBot && (user.flags & UserFlags.BUG_HUNTER) !== 0n;
 		const dmNsfwContext = guild ? undefined : await this.deps.persistenceService.resolveDmNsfwContext(channel, userId);
 		const updateResult = await this.deps.messageWriteLock.withFreshMessage(channelId, messageId, async (fresh) => {
 			if (!fresh) throw new UnknownMessageError();
@@ -190,9 +189,9 @@ export class MessageEditService {
 					attachmentUploadUserId: userId,
 					allowEmbeds: canEmbedLinks,
 					isBot: user?.isBot,
-					isBugHunterBot,
 					locale: user?.locale,
 					dmNsfwContext,
+					hasPermission,
 				}),
 			);
 		});
@@ -226,12 +225,22 @@ export class MessageEditService {
 				delivered: !(dmRecipientId !== null && isDirectDeliverySuppressed(user)),
 				userRepository: this.deps.userRepository,
 			});
+			emitProductEvent(
+				'message.updated',
+				{
+					message_id: updatedMessage.id.toString(),
+					channel_id: channel.id.toString(),
+					guild_id: guild?.id ?? null,
+					author_id: user.id.toString(),
+				},
+				{naturalId: `${updatedMessage.id}:${updatedMessage.editedTimestamp?.getTime() ?? Date.now()}`},
+			);
 		}
 		void updateResult.enqueueDeferredEmbeds().catch((error) => {
 			Logger.warn({error, messageId: messageId.toString()}, 'Failed to enqueue deferred embed extraction after edit');
 		});
 		if (channel.indexedAt != null) {
-			void this.deps.searchService.updateMessageIndex(updatedMessage);
+			this.deps.searchService.updateMessageIndex(updatedMessage);
 		}
 		return {message: updatedMessage, authChannel};
 	}

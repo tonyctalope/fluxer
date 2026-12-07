@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {Config} from '@app/api/Config';
 import {mapGuildFeatures} from '@app/api/guild/GuildFeatureUtils';
 import {
 	stripGuildBannerForFeatures,
@@ -14,7 +15,10 @@ import type {GuildEmoji} from '@app/api/models/GuildEmoji';
 import type {GuildMember} from '@app/api/models/GuildMember';
 import type {GuildRole} from '@app/api/models/GuildRole';
 import type {GuildSticker} from '@app/api/models/GuildSticker';
+import {guildHasStageChannels} from '@app/api/stage/StageChannelsGate';
 import {hiddenGuildMember, isHiddenPartial} from '@app/api/user/ProfileVisibility';
+import {getEffectiveGuildMfaLevel} from '@fluxer/constants/src/GuildConstants';
+import {STAGE_LIMITS} from '@fluxer/constants/src/StageConstants';
 import type {
 	GuildEmojiResponse,
 	GuildEmojiWithUserResponse,
@@ -66,8 +70,11 @@ export function mapGuildToGuildResponse(
 		rules_channel_id: guild.rulesChannelId ? guild.rulesChannelId.toString() : null,
 		afk_channel_id: guild.afkChannelId ? guild.afkChannelId.toString() : null,
 		afk_timeout: guild.afkTimeout,
+		...(guildHasStageChannels(guild.features)
+			? {max_stage_video_channel_users: guild.maxStageVideoChannelUsers ?? STAGE_LIMITS.DEFAULT_MAX_VIDEO_USERS}
+			: {}),
 		verification_level: guild.verificationLevel,
-		mfa_level: guild.mfaLevel,
+		mfa_level: getEffectiveGuildMfaLevel(guild.mfaLevel, guild.features, Config.instance.selfHosted),
 		nsfw_level: guild.nsfwLevel,
 		nsfw: guild.nsfw,
 		content_warning_level: guild.contentWarningLevel as 0 | 1,

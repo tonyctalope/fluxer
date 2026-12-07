@@ -34,6 +34,7 @@ import {
 	type InstanceAppPublic,
 	type InstanceBuiltInGuildBadgeImages,
 	type InstanceCommunity,
+	type InstanceConnectionProvider,
 	type InstanceDomainMigration,
 	type InstanceFeatures,
 	type InstanceGuildBadge,
@@ -45,6 +46,7 @@ import {
 	REGISTRATION_MODES,
 } from '@fluxer/instance_bootstrap/src/Types';
 import type {LimitConfigSnapshot, LimitFilter, LimitRule} from '@fluxer/limits/src/LimitTypes';
+import {INSTALL_METHODS, type InstallMethod} from '@fluxer/schema/src/domains/instance/InstanceSchemas';
 
 const LIMIT_KEYS_SET = new Set<string>(LIMIT_KEYS);
 const DEFAULT_PREMIUM_PRODUCT_NAME = 'Plutonium';
@@ -84,7 +86,6 @@ export interface RuntimeConfigSnapshot extends RuntimeConfigIdentity {
 	readonly customBadgesVersion: string | null;
 	readonly builtInGuildBadgeImages: InstanceBuiltInGuildBadgeImages;
 	readonly hiddenBuiltInGuildBadges: InstanceHiddenBuiltInGuildBadges;
-	readonly hiddenRoleIds: ReadonlyArray<string>;
 }
 
 export class InvalidRuntimeConfigSnapshotError extends Error {
@@ -285,6 +286,7 @@ function readFeatures(value: unknown): InstanceFeatures {
 		'email_codes',
 		'date_of_birth_step',
 		'discovery_enabled',
+		'proxy_attachments_through_api',
 	] as const) {
 		const value = readOptionalBoolean(source, key, `features.${key}`);
 		if (value !== undefined) {
@@ -350,6 +352,10 @@ function readSso(value: unknown): InstanceSso | null {
 	if (available !== undefined) {
 		sso.available = available;
 	}
+	const providerTrait = readOptionalText(source, 'provider_trait');
+	if (providerTrait != null) {
+		sso.provider_trait = providerTrait;
+	}
 	return sso;
 }
 
@@ -392,7 +398,23 @@ function readServices(value: unknown): InstanceServices {
 		gif_enabled: readBoolean(source, 'gif_enabled', 'services.gif_enabled'),
 		youtube_enabled: readBoolean(source, 'youtube_enabled', 'services.youtube_enabled'),
 		bluesky_enabled: readBoolean(source, 'bluesky_enabled', 'services.bluesky_enabled'),
+		connection_providers: readConnectionProviders(source['connection_providers']),
 	};
+}
+
+function readConnectionProviders(value: unknown): Array<InstanceConnectionProvider> {
+	if (!Array.isArray(value)) {
+		return [];
+	}
+	return value.map((entry, index) => {
+		const path = `services.connection_providers.${index}`;
+		const source = readRecord(entry, path);
+		return {
+			id: readNonEmptyString(source, 'id', `${path}.id`),
+			name: readNonEmptyString(source, 'name', `${path}.name`),
+			icon_url: readNullableAbsoluteHttpUrl(source, 'icon_url', `${path}.icon_url`),
+		};
+	});
 }
 
 function readLimitFilter(value: unknown, path: string): LimitFilter {
@@ -463,6 +485,13 @@ function readOptionalLockReason(source: Record<string, unknown>): AccountIdentit
 	return Object.values(AccountIdentityLockReasons).find((reason) => reason === value) ?? null;
 }
 
+function readOptionalInstallMethod(source: Record<string, unknown>): InstallMethod | null | undefined {
+	if (!Object.hasOwn(source, 'install_method')) {
+		return undefined;
+	}
+	return INSTALL_METHODS.find((method) => method === source.install_method) ?? null;
+}
+
 function readAppPublic(value: unknown): InstanceAppPublic {
 	const source = readRecord(value, 'appPublic');
 	const branding = readRecord(source.branding, 'appPublic.branding');
@@ -476,6 +505,7 @@ function readAppPublic(value: unknown): InstanceAppPublic {
 	);
 	const setupTokenRequired = readOptionalBoolean(setup, 'setup_token_required', 'appPublic.setup.setup_token_required');
 	const accountIdentityLockReason = readOptionalLockReason(setup);
+	const installMethod = readOptionalInstallMethod(setup);
 	return {
 		branding: {
 			product_name: readNonEmptyString(branding, 'product_name', 'appPublic.branding.product_name'),
@@ -540,6 +570,8 @@ function readAppPublic(value: unknown): InstanceAppPublic {
 			...(accountIdentityLocked === undefined ? {} : {account_identity_locked: accountIdentityLocked}),
 			...(accountIdentityLockReason === undefined ? {} : {account_identity_lock_reason: accountIdentityLockReason}),
 			...(setupTokenRequired === undefined ? {} : {setup_token_required: setupTokenRequired}),
+			...(installMethod === undefined ? {} : {install_method: installMethod}),
+			...(Object.hasOwn(setup, 'setup_command') ? {setup_command: readOptionalText(setup, 'setup_command')} : {}),
 		},
 		legal: {
 			terms_url: readNullableAbsoluteHttpUrl(legal, 'terms_url', 'appPublic.legal.terms_url'),
@@ -648,16 +680,6 @@ function readHiddenBuiltInGuildBadges(value: unknown): InstanceHiddenBuiltInGuil
 	return BUILT_IN_GUILD_BADGE_KINDS.filter((kind) => value.includes(kind));
 }
 
-function readHiddenRoleIds(value: unknown): ReadonlyArray<string> {
-	if (value === undefined) {
-		return [];
-	}
-	if (!Array.isArray(value) || !value.every((id) => typeof id === 'string')) {
-		invalid('hiddenRoleIds', 'must be an array of strings');
-	}
-	return [...value];
-}
-
 export function requireRuntimeConfigSnapshot(value: unknown): RuntimeConfigSnapshot {
 	const source = readRecord(value, 'root');
 	return {
@@ -695,6 +717,5 @@ export function requireRuntimeConfigSnapshot(value: unknown): RuntimeConfigSnaps
 				: readNonEmptyString(source, 'customBadgesVersion', 'customBadgesVersion'),
 		builtInGuildBadgeImages: readBuiltInGuildBadgeImages(source.builtInGuildBadgeImages),
 		hiddenBuiltInGuildBadges: readHiddenBuiltInGuildBadges(source.hiddenBuiltInGuildBadges),
-		hiddenRoleIds: readHiddenRoleIds(source.hiddenRoleIds),
 	};
 }

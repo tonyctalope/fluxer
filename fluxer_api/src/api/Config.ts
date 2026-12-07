@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {availableParallelism} from 'node:os';
 import type {
 	AgePolicyConfig,
 	APIConfig,
@@ -10,7 +11,6 @@ import type {
 import {
 	parseOperatorPassMaxQuantity,
 	parseOperatorPassReleaseLists,
-	parseOperatorPassStandardPrices,
 	parseOperatorPassWallTiers,
 	parseOperatorPassWithdrawalCountries,
 	resolveOperatorPassDisabledCurrencies,
@@ -20,12 +20,15 @@ import {OperatorPassRateLimitConfigs} from '@app/api/rate_limit_configs/Operator
 import {parseIpBanEntry} from '@app/api/utils/IpRangeUtils';
 import {trimTrailingSlash} from '@app/api/utils/UrlUtils';
 import type {WorkerTaskName} from '@app/api/worker/WorkerLaneConfig';
+import {parseUploadsTtlMs} from '@fluxer/config/src/ConfigLoader';
 import type {MasterConfig} from '@fluxer/config/src/MasterConfig';
 import {EmailDeliveryModes} from '@fluxer/constants/src/AccountConfigConstants';
 import {smtpTlsModeFromSecure} from '@fluxer/constants/src/SmtpConstants';
 import {parseIpAddress} from '@fluxer/ip_utils/src/IpAddress';
 import type {GeoEntry} from '@fluxer/schema/src/domains/geolocation/GeolocationSchemas';
+import {INSTALL_METHODS, type InstallMethod} from '@fluxer/schema/src/domains/instance/InstanceSchemas';
 import {normalizeString} from '@fluxer/schema/src/primitives/SchemaPrimitives';
+import {parseCassandraConsistency, parseCassandraSerialConsistency} from '@pkgs/cassandra/src/Client';
 import {parseGeoipSourceConfig, resolveGeoipRuntimeSourceConfig} from '@pkgs/geoip/src/GeoipStartup';
 
 function extractHostname(url: string): string {
@@ -209,8 +212,12 @@ function resolveSetupToken(master: MasterConfig): string | null {
 	return token;
 }
 
+function resolveInstallMethod(value: string | undefined): InstallMethod | null {
+	const method = value?.trim().toLowerCase();
+	return INSTALL_METHODS.find((known) => known === method) ?? null;
+}
+
 const ISO_INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u;
-const OPERATOR_PASS_MAX_GRACE_MINUTES = 24 * 60;
 
 function parseIsoInstant(value: string | undefined, envName: string): Date {
 	const trimmed = (value ?? '').trim();
@@ -251,21 +258,6 @@ function resolveOperatorPassClockOffsetMs(master: MasterConfig): number {
 
 function buildOperatorPassConfig(master: MasterConfig): OperatorPassConfig {
 	const source = master.operator_pass;
-	const priceRisesAt = parseOptionalIsoInstant(source.price_rises_at, 'FLUXER_OPERATOR_PASS_PRICE_RISES_AT');
-	if (priceRisesAt === null && master.env === 'production' && !master.instance.self_hosted) {
-		console.warn('FLUXER_OPERATOR_PASS_PRICE_RISES_AT is not set, the Operator Pass early bird price never ends');
-	}
-	const graceMinutes = source.grace_minutes;
-	if (
-		typeof graceMinutes !== 'number' ||
-		!Number.isInteger(graceMinutes) ||
-		graceMinutes < 0 ||
-		graceMinutes > OPERATOR_PASS_MAX_GRACE_MINUTES
-	) {
-		throw new Error(
-			`FLUXER_OPERATOR_PASS_GRACE_MINUTES must be an integer between 0 and ${OPERATOR_PASS_MAX_GRACE_MINUTES}`,
-		);
-	}
 	const labsGuildId = parseOptionalSnowflake(source.labs_guild_id, 'FLUXER_LABS_GUILD_ID');
 	const labsOperatorRoleId = parseOptionalSnowflake(source.labs_operator_role_id, 'FLUXER_LABS_OPERATOR_ROLE_ID');
 	if ((labsGuildId === null) !== (labsOperatorRoleId === null)) {
@@ -275,10 +267,6 @@ function buildOperatorPassConfig(master: MasterConfig): OperatorPassConfig {
 	if (labsVisionaryRoleId !== null && labsGuildId === null) {
 		throw new Error('FLUXER_LABS_VISIONARY_ROLE_ID needs FLUXER_LABS_GUILD_ID');
 	}
-	const labsAccessRoleId = parseOptionalSnowflake(source.labs_access_role_id, 'FLUXER_LABS_ACCESS_ROLE_ID');
-	if (labsAccessRoleId !== null && labsGuildId === null) {
-		throw new Error('FLUXER_LABS_ACCESS_ROLE_ID needs FLUXER_LABS_GUILD_ID');
-	}
 	const labsOperatorsChannelId = parseOptionalSnowflake(
 		source.labs_operators_channel_id,
 		'FLUXER_LABS_OPERATORS_CHANNEL_ID',
@@ -286,40 +274,42 @@ function buildOperatorPassConfig(master: MasterConfig): OperatorPassConfig {
 	if (labsOperatorsChannelId !== null && labsGuildId === null) {
 		throw new Error('FLUXER_LABS_OPERATORS_CHANNEL_ID needs FLUXER_LABS_GUILD_ID');
 	}
-	const standardPricesMinor = parseOperatorPassStandardPrices(source.standard_prices_minor);
-	const hostedSale = priceRisesAt !== null && master.env === 'production' && !master.instance.self_hosted;
-	if (hostedSale && standardPricesMinor === null) {
-		throw new Error(
-			'FLUXER_OPERATOR_PASS_STANDARD_PRICE_* must be set in production when FLUXER_OPERATOR_PASS_PRICE_RISES_AT is set',
-		);
-	}
 	if (
-		hostedSale &&
-		(labsGuildId === null ||
-			labsOperatorRoleId === null ||
-			labsVisionaryRoleId === null ||
-			labsOperatorsChannelId === null)
+		master.env === 'production' &&
+		!master.instance.self_hosted &&
+		(labsGuildId === null || labsVisionaryRoleId === null || labsOperatorsChannelId === null)
 	) {
 		throw new Error(
-			'FLUXER_LABS_GUILD_ID, FLUXER_LABS_OPERATOR_ROLE_ID, FLUXER_LABS_VISIONARY_ROLE_ID and FLUXER_LABS_OPERATORS_CHANNEL_ID must be set in production when FLUXER_OPERATOR_PASS_PRICE_RISES_AT is set',
+			'FLUXER_LABS_GUILD_ID, FLUXER_LABS_OPERATOR_ROLE_ID, FLUXER_LABS_VISIONARY_ROLE_ID and FLUXER_LABS_OPERATORS_CHANNEL_ID must be set in production',
 		);
 	}
 	return {
-		priceRisesAt,
-		graceMs: graceMinutes * 60 * 1000,
 		clockOffsetMs: resolveOperatorPassClockOffsetMs(master),
 		labsGuildId,
 		labsOperatorRoleId,
 		labsVisionaryRoleId,
-		labsAccessRoleId,
 		labsOperatorsChannelId,
-		standardPricesMinor,
 		releaseLists: parseOperatorPassReleaseLists(source.release_lists),
 		withdrawalCountries: parseOperatorPassWithdrawalCountries(source.withdrawal_countries),
 		wallTierMinimums: parseOperatorPassWallTiers(source.wall_tiers),
 		maxQuantity: parseOperatorPassMaxQuantity(source.max_quantity),
 		disabledCurrencies: resolveOperatorPassDisabledCurrencies(source.localized_prices_enabled),
 	};
+}
+
+const VALKEY_DEFAULT_MAXMEMORY_BYTES = 192 * 1024 * 1024;
+const KV_POSTGRES_ROW_OVERHEAD_FACTOR = 4;
+
+function defaultKVPostgresMaxConnections(embeddedWorker: boolean): number {
+	return Math.min(25, Math.max(4, (embeddedWorker ? 3 : 2) * availableParallelism()));
+}
+
+function buildStorageConfig(master: MasterConfig): APIConfig['storage'] {
+	const {backend, root, uploads_ttl, read_only} = master.storage;
+	if (backend === 's3') {
+		return {backend, root: '', uploadsTtlMs: null, readOnly: read_only};
+	}
+	return {backend, root, uploadsTtlMs: parseUploadsTtlMs(uploads_ttl), readOnly: read_only};
 }
 
 export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
@@ -330,6 +320,7 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 	const postgresSource = master.database.postgres;
 	const apiWorkerConfig = master.services.api?.worker;
 	const s3Config = master.s3;
+	const storage = buildStorageConfig(master);
 	const geoipSourceConfig = resolveGeoipRuntimeSourceConfig(parseGeoipSourceConfig(master.geoip.maxmind_db_path), {
 		serviceName: 'api',
 	});
@@ -360,6 +351,8 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 	return {
 		nodeEnv: master.env === 'test' ? 'development' : master.env,
 		port: master.services.api.port,
+		host: master.services.api.host,
+		metricsPort: master.services.api.metrics_port,
 		headersTimeoutMs: master.services.api.headers_timeout_ms,
 		requestTimeoutMs: master.services.api.request_timeout_ms,
 		maxInflightRequests: master.services.api.max_inflight_requests,
@@ -371,6 +364,8 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 			port: cassandraSource?.port ?? 9042,
 			keyspace: cassandraSource?.keyspace ?? '',
 			localDc: cassandraSource?.local_dc ?? '',
+			consistency: parseCassandraConsistency(cassandraSource?.consistency),
+			serialConsistency: parseCassandraSerialConsistency(cassandraSource?.serial_consistency),
 			username: cassandraSource?.username ?? '',
 			password: cassandraSource?.password ?? '',
 		},
@@ -393,16 +388,28 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 		kv: {
 			url: master.internal.kv,
 			mode: master.internal.kv_mode,
+			postgresMaxConnections:
+				master.internal.kv_postgres?.max_connections ??
+				defaultKVPostgresMaxConnections(apiWorkerConfig?.embedded ?? false),
+			postgresMaxBytes:
+				master.internal.kv_postgres?.max_bytes ?? VALKEY_DEFAULT_MAXMEMORY_BYTES * KV_POSTGRES_ROW_OVERHEAD_FACTOR,
 		},
 		nats: {
 			coreUrl: master.services.nats?.core_url ?? 'nats://127.0.0.1:4222',
 			jetStreamUrl: master.services.nats?.jetstream_url ?? 'nats://127.0.0.1:4223',
 			authToken: master.services.nats?.auth_token ?? '',
 		},
+		storage,
 		storageChangeFeed: {
 			enabled: master.services.api.storage_change_feed?.enabled ?? false,
 			stream: master.services.api.storage_change_feed?.stream ?? 'STORAGE_CHANGES',
 			skipBuckets: master.services.api.storage_change_feed?.skip_buckets ?? [s3Buckets.uploads],
+		},
+		cassandraWriteCapture: {
+			mode: master.services.api.cassandra_write_capture?.mode ?? 'off',
+			natsUrl: master.services.api.cassandra_write_capture?.nats_url ?? '',
+			authToken: master.services.api.cassandra_write_capture?.auth_token ?? '',
+			stream: master.services.api.cassandra_write_capture?.stream ?? 'CASSANDRA_CDC',
 		},
 		search: {
 			engine: master.integrations.search?.engine ?? 'elasticsearch',
@@ -465,6 +472,21 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 			accessKeyId: s3Config.access_key_id,
 			secretAccessKey: s3Config.secret_access_key,
 			buckets: s3Buckets,
+			storeId: s3Config.store_id ?? 'primary',
+			dualStoreEnabled: s3Config.dual_store_enabled ?? false,
+			fallbackReadsEnabled: s3Config.fallback_reads_enabled ?? false,
+			fallback: s3Config.fallback
+				? {
+						storeId: s3Config.fallback.store_id,
+						endpoint: s3Config.fallback.endpoint,
+						presignedUrlBase: s3Config.fallback.presigned_url_base,
+						forcePathStyle: s3Config.fallback.force_path_style ?? true,
+						region: s3Config.fallback.region,
+						accessKeyId: s3Config.fallback.access_key_id,
+						secretAccessKey: s3Config.fallback.secret_access_key,
+						bucketMap: s3Config.fallback.bucket_map,
+					}
+				: undefined,
 		},
 		email: {
 			...resolveEnvEmailSwitch(master.integrations.email),
@@ -475,9 +497,11 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 			supportAlertEmail: master.integrations.email.support_alert_email?.trim() || null,
 			appBaseUrl: resolveEmailAppBaseUrl(master),
 			smtp: master.integrations.email.smtp ? toSmtpConfig(master.integrations.email.smtp) : undefined,
+			outboxTemplates: master.integrations.email.outbox_templates ?? [],
 			fallback: master.integrations.email.fallback
 				? {
 						domains: master.integrations.email.fallback.domains,
+						failover: master.integrations.email.fallback.failover ?? false,
 						smtp: {
 							...toSmtpConfig(master.integrations.email.fallback.smtp),
 							headers: master.integrations.email.fallback.smtp.headers,
@@ -486,10 +510,16 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 				: undefined,
 		},
 		blocklistFeeds: {
-			enabled: master.integrations.blocklist_feeds.enabled ?? !master.instance.self_hosted,
+			enabled:
+				Boolean(master.integrations.blocklist_feeds.bucket) &&
+				(master.integrations.blocklist_feeds.enabled ?? !master.instance.self_hosted),
+			bucket: master.integrations.blocklist_feeds.bucket ?? '',
 		},
 		breachedPasswordCheck: {
 			enabled: master.integrations.breached_password_check.enabled ?? !master.instance.self_hosted,
+		},
+		unfurl: {
+			enabled: master.integrations.unfurl.enabled,
 		},
 		voice: {
 			enabled: master.integrations.voice.enabled,
@@ -503,6 +533,10 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 			turnServers: master.integrations.voice.turn_servers ?? [],
 			joinAllowPrivateEndpoints: master.integrations.voice.join_allow_private_endpoints ?? false,
 			healthIntervalMs: master.integrations.voice.health_interval_ms ?? 15000,
+			participantSweepEnabled: master.integrations.voice.participant_sweep_enabled ?? true,
+			participantSweepDryRun: master.integrations.voice.participant_sweep_dry_run ?? true,
+			stageRelayUrl: master.integrations.voice.stage_relay_url,
+			stageRelaySecret: master.integrations.voice.stage_relay_secret,
 		},
 		stripe: {
 			enabled: master.integrations.stripe.enabled,
@@ -550,9 +584,15 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 						gift1YearInr: master.integrations.stripe.prices.gift_1_year_inr,
 						gift1YearPln: master.integrations.stripe.prices.gift_1_year_pln,
 						gift1YearTry: master.integrations.stripe.prices.gift_1_year_try,
+						gift6MonthUsd: master.integrations.stripe.prices.gift_6_month_usd,
+						gift6MonthEur: master.integrations.stripe.prices.gift_6_month_eur,
+						gift6MonthDkk: master.integrations.stripe.prices.gift_6_month_dkk,
+						gift6MonthNok: master.integrations.stripe.prices.gift_6_month_nok,
+						gift6MonthSek: master.integrations.stripe.prices.gift_6_month_sek,
 					}
 				: undefined,
 			legacyPrices: master.integrations.stripe.legacy_prices,
+			giftMaxQuantity: master.integrations.stripe.gift_max_quantity,
 		},
 		cachePurge: {
 			adapter: master.integrations.cache_purge.adapter,
@@ -585,6 +625,17 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 			connectionInitiationSecret: master.auth.connection_initiation_secret,
 			profilePseudonymSecret: master.auth.profile_pseudonym_secret,
 			ssoAllowPrivateAddresses: master.auth.sso_allow_private_addresses,
+			sso: {
+				enabled: master.auth.sso.enabled,
+				enforced: master.auth.sso.enforced,
+				autoProvision: master.auth.sso.auto_provision,
+				issuer: master.auth.sso.issuer,
+				clientId: master.auth.sso.client_id,
+				clientSecret: master.auth.sso.client_secret,
+				scope: master.auth.sso.scope,
+				displayName: master.auth.sso.display_name,
+				allowedDomains: master.auth.sso.allowed_domains,
+			},
 			passkeys: {
 				rpName: master.auth.passkeys.rp_name,
 				rpId: master.auth.passkeys.rp_id,
@@ -620,6 +671,8 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 			setup: {
 				configured: master.instance.setup.configured,
 				token: resolveSetupToken(master),
+				installMethod: resolveInstallMethod(master.instance.setup.install_method),
+				command: master.instance.setup.command?.trim() || null,
 			},
 			accountIdentity: master.instance.account_identity,
 			tagStyle: master.instance.tag_style,
@@ -644,7 +697,8 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 			validateResponses: resolveValidateResponses(master),
 		},
 		presignedAttachmentUploadsEnabled: master.services.api.presigned_attachment_uploads_enabled ?? false,
-		presignedHarvestDownloadsEnabled: master.services.api.presigned_harvest_downloads_enabled ?? true,
+		presignedHarvestDownloadsEnabled:
+			storage.backend === 's3' && (master.services.api.presigned_harvest_downloads_enabled ?? true),
 		attachmentDecayEnabled: master.attachment_decay_enabled,
 		deletionGracePeriodHours: master.dev.test_mode_enabled ? 0.01 : master.deletion_grace_period_hours,
 		inactivityDeletionThresholdDays: master.inactivity_deletion_threshold_days,
@@ -698,6 +752,7 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 				lifecycle: apiWorkerConfig?.lane_concurrency_overrides?.lifecycle,
 				batch: apiWorkerConfig?.lane_concurrency_overrides?.batch,
 				crosspost: apiWorkerConfig?.lane_concurrency_overrides?.crosspost,
+				email: apiWorkerConfig?.lane_concurrency_overrides?.email,
 			},
 		},
 	};
@@ -705,6 +760,7 @@ export function buildAPIConfigFromMaster(master: MasterConfig): APIConfig {
 
 interface APIServerOptions {
 	port: number;
+	hostname?: string;
 	headersTimeoutMs: number;
 	requestTimeoutMs: number;
 }
@@ -712,6 +768,7 @@ interface APIServerOptions {
 export function buildAPIServerOptions(config: APIConfig): APIServerOptions {
 	return {
 		port: config.port,
+		hostname: config.host,
 		headersTimeoutMs: config.headersTimeoutMs,
 		requestTimeoutMs: config.requestTimeoutMs,
 	};

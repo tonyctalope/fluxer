@@ -10,6 +10,11 @@ const DESKTOP_DOWNLOAD_NAGBAR_DESCRIPTOR = msg({
 	comment:
 		'Developer / debug surface — keep terse and technical. Label in the developer Nagbar controls panel for the desktop-download banner.',
 });
+const MOBILE_APP_NAGBAR_DESCRIPTOR = msg({
+	message: 'Mobile app nagbar',
+	comment:
+		'Developer / debug surface — keep terse and technical. Label in the developer Nagbar controls panel for the banner that points to the Fluxer app on the App Store and Google Play.',
+});
 const COMMUNITY_MEMBERSHIP_CTA_NAGBAR_DESCRIPTOR = msg({
 	message: 'Community membership CTA nagbar',
 	comment:
@@ -258,6 +263,15 @@ export const getNagbarControls = (): Array<NagbarControlDefinition> => [
 		resetKeys: ['forceDesktopDownload', 'desktopDownloadDismissed'],
 		actualStatus: USING_ACTUAL_STATE,
 		dismissedKey: 'desktopDownloadDismissed',
+	}),
+	createNagbarControl({
+		key: 'forceMobileApp',
+		label: MOBILE_APP_NAGBAR_DESCRIPTOR,
+		forceKey: 'forceMobileApp',
+		forceHideKey: 'forceHideMobileApp',
+		resetKeys: ['forceMobileApp', 'mobileAppDismissed'],
+		actualStatus: USING_ACTUAL_STATE,
+		dismissedKey: 'mobileAppDismissed',
 	}),
 	createNagbarControl({
 		key: 'forceGuildMembershipCta',
