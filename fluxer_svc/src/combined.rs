@@ -3,7 +3,7 @@
 use crate::config::ServiceConfig;
 use crate::metrics::ServiceMetrics;
 use crate::router::{
-    Inflight, MAX_ROUTER_REQUEST_BYTES, RouterService, SHARD_REQUEST_TIMEOUT, coalesce,
+    Inflight, MAX_ROUTER_REQUEST_BYTES, RouterService, coalesce,
 };
 use crate::shard::{Endpoint, ShardService, serve, shard_metrics};
 use crate::transport::{Transport, TransportMessage, reply_bytes, reply_json_error};
@@ -180,7 +180,7 @@ where
         let _permit = permit;
         shard.handle(request).await
     });
-    let response = tokio::time::timeout(SHARD_REQUEST_TIMEOUT, work)
+    let response = tokio::time::timeout(R::REQUEST_TIMEOUT, work)
         .await
         .map_err(|_| CallError::Timeout)?
         .map_err(|error| CallError::Handler(error.into()))?

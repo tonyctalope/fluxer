@@ -31,6 +31,10 @@ impl RouterService for UnfurlRouter {
     type Request = UnfurlRequest;
     type Response = UnfurlResponse;
 
+    // An unfurl through an embed fixer fetches the page, then the media proxy probes its
+    // video: often more than the default 5 s. The API waits 12 s for an unfurl.
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(11);
+
     fn service_name(&self) -> &str {
         "unfurl"
     }

@@ -24,6 +24,7 @@ pub struct UnfurlShard {
     cache: Cache<String, Arc<UnfurlResult>>,
     lifetime: Duration,
     http_client: reqwest::Client,
+    rewrite_http_client: reqwest::Client,
     resolvers: Vec<Box<dyn crate::resolvers::Resolver>>,
     media_proxy: MediaProxyClient,
     self_hosted: bool,
@@ -115,6 +116,11 @@ impl UnfurlShard {
             .dns_resolver(Arc::new(crate::network_policy::PinnedDnsResolver))
             .build()
             .context("failed to build external HTTP client")?;
+        let rewrite_http_client = base_http_client_builder()
+            .user_agent(REWRITE_USER_AGENT)
+            .dns_resolver(Arc::new(crate::network_policy::PinnedDnsResolver))
+            .build()
+            .context("failed to build host rewrite HTTP client")?;
         let media_proxy_http_client = base_http_client_builder()
             .build()
             .context("failed to build internal HTTP client")?;
@@ -143,6 +149,7 @@ impl UnfurlShard {
             cache: build_l2_cache(lifetime, default_empty_entry_lifetime()),
             lifetime,
             http_client,
+            rewrite_http_client,
             resolvers,
             media_proxy,
             self_hosted: config.self_hosted,
@@ -175,7 +182,11 @@ impl UnfurlShard {
         let ctx = ResolveContext {
             url: fetch_url.clone(),
             original_url: parsed.clone(),
-            http_client: self.http_client.clone(),
+            http_client: if rewritten.is_some() {
+                self.rewrite_http_client.clone()
+            } else {
+                self.http_client.clone()
+            },
             nsfw_mode,
             media_proxy: &self.media_proxy,
             self_hosted: self.self_hosted,
@@ -293,6 +304,11 @@ fn build_l2_cache(
         .expire_after(UnfurlEntryExpiry::new(empty_entry_lifetime))
         .build()
 }
+
+// Embed fixers (oginstagram, facebed…) only serve their embed page to crawlers they
+// recognise and redirect or refuse everyone else, so rewritten links are fetched as one.
+const REWRITE_USER_AGENT: &str =
+    "Mozilla/5.0 (compatible; Fluxerbot/1.0; +https://fluxer.com) Discordbot/2.0";
 
 fn base_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()

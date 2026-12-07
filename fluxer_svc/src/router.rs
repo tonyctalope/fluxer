@@ -35,6 +35,8 @@ pub trait RouterService: Send + Sync + 'static {
     type Response: serde::Serialize + serde::de::DeserializeOwned + Clone + Send + Sync + 'static;
 
     const CACHES_RESPONSES: bool = true;
+    /// How long a request may take before the caller gets `shard_unavailable`.
+    const REQUEST_TIMEOUT: Duration = SHARD_REQUEST_TIMEOUT;
 
     fn service_name(&self) -> &str;
     fn route_key(request: &Self::Request) -> String;
@@ -148,7 +150,7 @@ async fn dispatch_to_shard<S: RouterService>(
         payload
     };
     let candidates = service.shard_candidates(request, ring);
-    let deadline = tokio::time::Instant::now() + SHARD_REQUEST_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + S::REQUEST_TIMEOUT;
     loop {
         let ready = states.ready.notified();
         tokio::pin!(ready);
@@ -191,7 +193,7 @@ async fn forward_to_all_shards<S: RouterService>(
         .context("failed to encode broadcast request as msgpack")?;
     let payload = payload.as_slice();
     let service_name = service.service_name();
-    let deadline = tokio::time::Instant::now() + SHARD_REQUEST_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + S::REQUEST_TIMEOUT;
     let request_shard = |shard_id| async move {
         let mut timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
         if timeout.is_zero() {
