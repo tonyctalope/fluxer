@@ -1,0 +1,194 @@
+# Builds ghcr.io/<owner>/fluxer:<release>: the official image of a Fluxer release with the
+# changes of the fluxer-fx branch built into its Rust services (packaging/monolith, target
+# "patched", as in docs.fluxer.com/operator/build-from-source/#build-a-change-on-top-of-a-release).
+# rexctl runs it with: rexctl config set image.repository=ghcr.io/<owner>/fluxer
+#
+# The patches always come from the fluxer-fx branch, whichever branch runs this file, so the
+# copy on the default branch (needed for the schedule and for workflow_dispatch) builds the same.
+name: fluxer-fx
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Fluxer release to build, such as 2026.1206.153645 (empty = the latest)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: fluxer-fx-${{ inputs.version || 'latest' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: fluxerapp/fluxer
+  PATCH_BRANCH: fluxer-fx
+  IMAGE: ghcr.io/${{ github.repository_owner }}/fluxer
+  # The rules the image is tested with; set the same with rexctl config set.
+  TEST_HOST_REWRITES: x.com=fxtwitter.com,twitter.com=fxtwitter.com,tiktok.com=tnktok.com,vm.tiktok.com=vm.tnktok.com,vt.tiktok.com=vt.tnktok.com,instagram.com=oginstagram.com,facebook.com=facebed.com,m.facebook.com=facebed.com,web.facebook.com=facebed.com,reddit.com=vxreddit.com,old.reddit.com=vxreddit.com,new.reddit.com=vxreddit.com,np.reddit.com=vxreddit.com
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Resolve release and patches
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-$(curl -fsSL https://fluxer.dev/rexctl/release.json | jq -r .version)}"
+          [[ "$version" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release version: $version"; exit 1; }
+          refs=$(git ls-remote --tags "https://github.com/$UPSTREAM_REPO.git" "fluxer-release@$version")
+          # An annotated tag also lists the commit it points to, as <tag>^{}.
+          rev=$(awk '/\^\{\}$/ {print $1}' <<<"$refs")
+          rev=${rev:-$(awk 'NR==1 {print $1}' <<<"$refs")}
+          [ -n "$rev" ] || { echo "::error::no tag fluxer-release@$version upstream"; exit 1; }
+          patch_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$PATCH_BRANCH" --jq .sha)
+          tag_patch="$version-fx-${patch_sha:0:7}"
+          echo "release $version = $rev, patches $PATCH_BRANCH@${patch_sha:0:7}"
+          build=true
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] && docker manifest inspect "$IMAGE:$tag_patch" >/dev/null 2>&1; then
+            echo "$IMAGE:$tag_patch exists, nothing to build"
+            build=false
+          fi
+          {
+            echo "version=$version"
+            echo "rev=$rev"
+            echo "patch_sha=$patch_sha"
+            echo "tag_patch=$tag_patch"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        if: steps.rel.outputs.build == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af >/dev/null
+          df -h /
+
+      - name: Apply patches on the release
+        if: steps.rel.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ steps.rel.outputs.rev }}
+          PATCH_SHA: ${{ steps.rel.outputs.patch_sha }}
+        run: |
+          set -euo pipefail
+          # Net diff of the patch branch against its merge base with upstream main.
+          gh api "repos/$GITHUB_REPOSITORY/compare/${UPSTREAM_REPO%%/*}:main...$PATCH_SHA" \
+            -H 'Accept: application/vnd.github.diff' > fx.diff
+          git init -q src
+          cd src
+          git fetch -q --depth=1 "https://github.com/$UPSTREAM_REPO.git" "$REV"
+          git checkout -q FETCH_HEAD
+          git apply --stat ../fx.diff
+          git apply --index ../fx.diff
+          # make image wants the release with your own commits on top.
+          git -c user.name=fluxer-fx -c user.email=fluxer-fx@localhost commit -q -m "fluxer-fx $PATCH_SHA"
+          git log --oneline -2
+
+      - name: Unit tests
+        if: steps.rel.outputs.build == 'true'
+        run: docker run --rm -v "$PWD/src:/src" -w /src rust:1-trixie cargo test --locked -p fluxer-unfurl -p fluxer-svc
+
+      - name: Build image
+        if: steps.rel.outputs.build == 'true'
+        working-directory: src
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          make image BASE="ghcr.io/fluxerapp/fluxer:$VERSION" IMAGE="$IMAGE:$VERSION"
+          label=$(docker image inspect "$IMAGE:$VERSION" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')
+          [ "$label" = "$VERSION" ] || { echo "::error::image version label is $label"; exit 1; }
+          docker run --rm "$IMAGE:$VERSION" help | head -5
+          df -h /
+
+      - name: Test link previews
+        if: steps.rel.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run -d --name nats --network host nats:2.10
+          docker run -d --name unfurl --network host \
+            --entrypoint /opt/fluxer/current/bin/fluxer-server \
+            -e FLUXER_SERVER_SERVICES=unfurl \
+            -e FLUXER_SVC_NAME=unfurl -e FLUXER_SVC_MODE=combined \
+            -e FLUXER_SVC_NATS_URL=nats://127.0.0.1:4222 \
+            -e FLUXER_MEDIA_PROXY_ENDPOINT=http://127.0.0.1:9 -e FLUXER_MEDIA_PROXY_SECRET_KEY=ci-test \
+            -e FLUXER_UNFURL_HOST_REWRITES="$TEST_HOST_REWRITES" \
+            "$IMAGE:$VERSION"
+          for _ in $(seq 60); do
+            docker logs unfurl 2>&1 | grep -q 'listening for requests' && break
+            docker inspect -f '{{.State.Running}}' unfurl | grep -q true || break
+            sleep 1
+          done
+          docker logs unfurl 2>&1 | tail -20
+          mkdir -p /tmp/client && cd /tmp/client
+          npm install --silent --no-save @nats-io/transport-node@3 >/dev/null
+          cat > test.cjs <<'JS'
+          // Same request as the API (svc.unfurl). No media proxy here, so videos and
+          // images are dropped: this checks that each site gives a preview at all.
+          const {connect} = require('@nats-io/transport-node');
+          const urls = [
+            'https://x.com/jack/status/20',
+            'https://www.tiktok.com/@scout2015/video/6718335390845095173',
+            'https://www.instagram.com/reel/C6bfaFzIqqR/',
+            'https://www.facebook.com/reel/578721235067082',
+            'https://www.reddit.com/r/IAmA/comments/z1c9z/i_am_barack_obama_president_of_the_united_states/',
+          ];
+          (async () => {
+            const nc = await connect({servers: 'nats://127.0.0.1:4222'});
+            let answered = 0;
+            for (const url of urls) {
+              const payload = {op: 'Unfurl', url, nsfw_mode: 'block', bypass_cache: true, cache_only: false,
+                youtube_api_key: null, klipy_api_key: null, activity_pub_key_id: null};
+              const t0 = Date.now();
+              try {
+                const r = await nc.request('svc.unfurl', new TextEncoder().encode(JSON.stringify(payload)), {timeout: 15000});
+                answered++;
+                const v = JSON.parse(new TextDecoder().decode(r.data));
+                const e = v.Resolved && v.Resolved.embeds[0];
+                const line = `${url} ${Date.now() - t0} ms`;
+                if (e && (e.title || e.description)) {
+                  console.log(`ok   ${line}: ${e.provider && e.provider.name} | ${(e.title || e.description).slice(0, 60)} | url ${e.url}`);
+                } else {
+                  console.log(`::warning::no preview for ${line}: ${JSON.stringify(v).slice(0, 200)}`);
+                }
+              } catch (err) {
+                console.log(`::warning::${url}: ${err.message}`);
+              }
+            }
+            await nc.close();
+            if (answered === 0) { console.log('::error::the unfurl service answered nothing'); process.exit(1); }
+          })();
+          JS
+          node test.cjs
+          docker logs unfurl 2>&1 | grep -iE 'warn|error' | tail -20 || true
+
+      - name: Push
+        if: steps.rel.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          TAG_PATCH: ${{ steps.rel.outputs.tag_patch }}
+        run: |
+          set -euo pipefail
+          docker tag "$IMAGE:$VERSION" "$IMAGE:$TAG_PATCH"
+          docker push -q "$IMAGE:$VERSION"
+          docker push -q "$IMAGE:$TAG_PATCH"
+          echo "Pushed $IMAGE:$VERSION and $IMAGE:$TAG_PATCH" >> "$GITHUB_STEP_SUMMARY"
