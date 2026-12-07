@@ -26,4 +26,6 @@ runs the unfurl tests and pushes a multi-arch image (linux/amd64 and linux/arm64
   (build one with *Run workflow* and the `revision` input)
 
 Use it in the self-hosted compose stack by overriding the `unfurl` and `unfurl-shard` images.
-If upstream changes conflict with the patches, the run fails: rebase `unfurl-fx` onto upstream `main`.
+The workflow applies the net diff of `unfurl-fx` against its merge base with upstream `main`. If
+upstream changes conflict with it, the run fails: merge the upstream release into `unfurl-fx`,
+resolve, then build that revision.

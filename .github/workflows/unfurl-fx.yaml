@@ -100,15 +100,16 @@ jobs:
           REV: ${{ needs.resolve.outputs.rev }}
         run: |
           set -euo pipefail
+          # Net diff of this branch against its merge base with upstream main, so conflict
+          # resolutions from upstream merges are kept (a commit-by-commit series would drop them).
           gh api "repos/$GITHUB_REPOSITORY/compare/${UPSTREAM_REPO%%/*}:main...$GITHUB_SHA" \
-            -H 'Accept: application/vnd.github.patch' > fx.patch
-          grep '^Subject:' fx.patch
+            -H 'Accept: application/vnd.github.diff' > fx.diff
           git init -q src
           cd src
           git fetch -q --depth=1 "https://github.com/$UPSTREAM_REPO.git" "$REV"
           git checkout -q FETCH_HEAD
-          git -c user.name=unfurl-fx -c user.email=unfurl-fx@localhost am -q ../fx.patch
-          git log --oneline -5
+          git apply --stat ../fx.diff
+          git apply --index ../fx.diff
 
       - name: Test
         run: docker run --rm -v "$PWD/src:/src" -w /src rust:1-trixie cargo test --locked -p fluxer-unfurl
